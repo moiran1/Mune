@@ -47,7 +47,7 @@ jobs:
         run: |
           set -e
           python3 -c '
-          import plistlib, struct, sys
+          import plistlib, struct
           with open("Mune/Info.plist", "rb") as f:
               info = plistlib.load(f)
           assert info["CFBundleDisplayName"] == "Mune", info["CFBundleDisplayName"]
@@ -86,6 +86,46 @@ jobs:
           fi
           xcodegen generate
 
+      - name: 运行核心引擎与 JSC 沙箱单元测试（macOS 原生）
+        run: |
+          set -e
+          mkdir -p /tmp/mune-core-tests
+          swiftc -O -parse-as-library \
+            -target x86_64-apple-macos14.0 \
+            -framework Foundation \
+            -framework CryptoKit \
+            -framework Security \
+            -framework JavaScriptCore \
+            -lz \
+            Mune/Core/Model/MusicModels.swift \
+            Mune/Core/Decryption/HostCrypto.swift \
+            Mune/Core/Decryption/AudioContainer.swift \
+            Mune/Core/Decryption/QMCDecryptor.swift \
+            Mune/Core/Decryption/QishuiDecryptor.swift \
+            Mune/Core/Decryption/LyricDecryption.swift \
+            Mune/Core/Decryption/ContentDecryption.swift \
+            Mune/Core/Decryption/MiniZipReader.swift \
+            Mune/Core/Net/CookieJar.swift \
+            Mune/Core/Net/NativeNetProvider.swift \
+            Mune/Core/Sandbox/JSCSandboxHost.swift \
+            Mune/Core/App/PlatformBrandHelper.swift \
+            Mune/Core/App/ShareLinkParser.swift \
+            Mune/Core/App/AppPreferences.swift \
+            Mune/Core/App/ListeningStatsStore.swift \
+            Mune/Core/App/LocalTasteRecommender.swift \
+            Mune/Core/Player/LyricParser.swift \
+            Mune/Core/Player/LyricClock.swift \
+            Mune/Core/Player/SourceSwitcher.swift \
+            Mune/Core/Plugins/PluginManifestValidator.swift \
+            Mune/Core/Plugins/PluginRuntime.swift \
+            Mune/Core/Plugins/LxRuntime.swift \
+            Mune/Core/Plugins/ScriptPlatform.swift \
+            Mune/Core/Plugins/PluginManager.swift \
+            Mune/UI/Navigation/NavShellLayout.swift \
+            scripts/run_core_tests.swift \
+            -o /tmp/mune-core-tests/runner
+          /tmp/mune-core-tests/runner
+
       - name: 编译未签名 Release iOS 应用
         run: |
           set -e
@@ -100,45 +140,17 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO
 
-      - name: 运行 iOS 模拟器单元测试
-        run: |
-          set -e
-          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)["devices"]
-          cands = []
-          for runtime, devs in data.items():
-              if "iOS" not in runtime:
-                  continue
-              for d in devs:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      cands.append((runtime, d.get("name", ""), d["udid"]))
-          cands.sort(key=lambda x: (x[0], x[1]))
-          if not cands:
-              sys.exit(1)
-          print(cands[0][2])
-          ')
-          echo "使用模拟器 UDID: $SIM_ID"
-          xcrun simctl list devices available | grep "$SIM_ID" || true
-          xcodebuild test \
-            -project Mune.xcodeproj \
-            -scheme Mune \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
-            -derivedDataPath build-test \
-            -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 30 \
-            -maximum-test-execution-time-allowance 60 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-
-      - name: 打包 Mune-unsigned.ipa
+      - name: 打包并校验 Mune-unsigned.ipa
         run: |
           set -e
           rm -rf dist
           mkdir -p dist/Payload
           cp -R build/Build/Products/Release-iphoneos/Mune.app dist/Payload/Mune.app
+          test -f dist/Payload/Mune.app/Info.plist
+          test -f dist/Payload/Mune.app/jsc_polyfills.js
+          test -f dist/Payload/Mune.app/plugin_preload.js
+          test -f dist/Payload/Mune.app/lx_preload.js
+          test -f dist/Payload/Mune.app/Mune
           (cd dist && zip -qry Mune-unsigned.ipa Payload)
           rm -rf dist/Payload
           ls -lh dist/Mune-unsigned.ipa
