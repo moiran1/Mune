@@ -63,7 +63,7 @@ jobs:
 
   build-and-test:
     name: Test & Build Unsigned IPA
-    runs-on: macos-latest
+    runs-on: macos-26-intel
 
     steps:
       - name: 检出代码
