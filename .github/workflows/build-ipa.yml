@@ -27,9 +27,43 @@ permissions:
   contents: write
 
 jobs:
+  lint-assets:
+    name: Lint Sandbox JS & Assets
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 校验沙箱 JS 语法
+        run: |
+          set -e
+          node --check Mune/Resources/Sandbox/jsc_polyfills.js
+          node --check Mune/Resources/Sandbox/plugin_preload.js
+          node --check Mune/Resources/Sandbox/lx_preload.js
+          echo "JS syntax OK"
+
+      - name: 校验 Info.plist 与 AppIcon 规格
+        run: |
+          set -e
+          python3 -c '
+          import plistlib, struct, sys
+          with open("Mune/Info.plist", "rb") as f:
+              info = plistlib.load(f)
+          assert info["CFBundleDisplayName"] == "Mune", info["CFBundleDisplayName"]
+          assert "audio" in info.get("UIBackgroundModes", [])
+          with open("Mune/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png", "rb") as f:
+              hdr = f.read(26)
+          assert hdr[:8] == b"\x89PNG\r\n\x1a\n"
+          w, h = struct.unpack(">II", hdr[16:24])
+          ct = hdr[25]
+          assert (w, h, ct) == (1024, 1024, 2), f"AppIcon mismatch: {w}x{h} colorType={ct}"
+          print(f"Info.plist OK, AppIcon {w}x{h} RGB OK")
+          '
+
   build-and-test:
     name: Test & Build Unsigned IPA
-    runs-on: macos-15-intel
+    runs-on: macos-latest
 
     steps:
       - name: 检出代码
@@ -38,6 +72,7 @@ jobs:
       - name: 安装 XcodeGen 并生成工程
         run: |
           set -e
+          sw_vers
           xcodebuild -version
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
