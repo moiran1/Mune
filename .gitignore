@@ -1,0 +1,11 @@
+.DS_Store
+Mune.xcodeproj/
+build/
+dist/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcuserstate
+xcuserdata/
+.swiftpm/

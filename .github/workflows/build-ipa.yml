@@ -1,0 +1,150 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "上传未签名 IPA 到 GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Release 标签（默认 v0.1.0）"
+        required: false
+        default: "v0.1.0"
+        type: string
+      release_notes:
+        description: "自定义 Release 说明（留空则自动从 CHANGELOG.md 提取）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  unit-tests:
+    name: iOS Simulator Unit Tests
+    runs-on: macos-15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen 并生成工程
+        run: |
+          set -e
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: 运行 iOS 模拟器单元测试
+        run: |
+          set -e
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if "iOS" in runtime:
+                  for d in devs:
+                      if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                          print(d["udid"])
+                          sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "使用模拟器 UDID: $SIM_ID"
+          xcodebuild test \
+            -project Mune.xcodeproj \
+            -scheme Mune \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-test \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+  build-ipa:
+    name: Build Unsigned IPA
+    needs: unit-tests
+    runs-on: macos-15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen 并生成工程
+        run: |
+          set -e
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: 编译未签名 Release iOS 应用
+        run: |
+          set -e
+          xcodebuild build \
+            -project Mune.xcodeproj \
+            -scheme Mune \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: 打包 Mune-unsigned.ipa
+        run: |
+          set -e
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/Mune.app dist/Payload/Mune.app
+          (cd dist && zip -qry Mune-unsigned.ipa Payload)
+          rm -rf dist/Payload
+          ls -lh dist/Mune-unsigned.ipa
+          shasum -a 256 dist/Mune-unsigned.ipa
+
+      - name: 上传 IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mune-unsigned-ipa
+          path: dist/Mune-unsigned.ipa
+          retention-days: 30
+
+      - name: 发布到 GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
+        run: |
+          set -e
+          TAG="${RELEASE_TAG:-v0.1.0}"
+          NOTES_FILE="/tmp/release-notes.md"
+          if [ -n "$RELEASE_NOTES_INPUT" ]; then
+            printf '%s\n' "$RELEASE_NOTES_INPUT" > "$NOTES_FILE"
+          elif [ -f "CHANGELOG.md" ]; then
+            awk -v tag="$TAG" '
+              index($0, "## [" tag "]") == 1 { flag=1; next }
+              flag && /^## \[/ { flag=0 }
+              flag && /^---$/ { next }
+              flag { print }
+            ' CHANGELOG.md > "$NOTES_FILE"
+          fi
+          if [ ! -s "$NOTES_FILE" ]; then
+            cat > "$NOTES_FILE" <<EOF
+          Mune iOS 未签名 IPA 构建产物（提交：\`$GITHUB_SHA\`），适用于 iOS 17.0+ 设备侧载安装（TrollStore / SideStore / AltStore / 自签工具）。
+          EOF
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "Mune $TAG" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release edit "$TAG" \
+              --title "Mune $TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+          gh release upload "$TAG" "dist/Mune-unsigned.ipa" --clobber

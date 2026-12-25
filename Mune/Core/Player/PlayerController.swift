@@ -1,0 +1,894 @@
+import Foundation
+import Observation
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+@Observable
+final class PlayerProgressState {
+    var positionMs: Int64 = 0
+    var durationMs: Int64 = 0
+    var isBuffering: Bool = false
+    var bufferedFraction: Double = 0
+    var lyricPositionMs: Int64 = 0
+}
+
+@Observable
+final class PlayerUIState {
+    var queue: [Song] = []
+    var currentIndex: Int = -1
+    var status: PlaybackStatus = .idle
+    var playMode: PlayMode = .sequential
+    var playbackSpeed: Float = 1.0
+    var desiredQuality: AudioQuality = .lossless
+    var sourceMode: SourceSelectionMode = .auto
+    var activeSourceLabel: String = ""
+    var errorMessage: String = ""
+    var currentLyrics: LyricsData? = nil
+    var lyricLines: [TimedLyricLine] = []
+    var sleepTimerRemainingSec: Int = 0
+    var commentsHot: [SongComment] = []
+    var commentsLatest: [SongComment] = []
+    var similarSongs: [Song] = []
+
+    var currentSong: Song? {
+        guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
+        return queue[currentIndex]
+    }
+
+    var isPlaying: Bool { status == .playing }
+}
+
+final class PlayerController {
+    let ui = PlayerUIState()
+    let progress = PlayerProgressState()
+
+    private let prefs: AppPreferences
+    private let pluginManager: PluginManager
+    private let sourceSwitcher = SourceSwitcher()
+    private let statsStore: ListeningStatsStore
+    private let onHistory: (Song) -> Void
+    private let onLog: (String, String) -> Void
+    private let onToast: (String) -> Void
+
+    private var player: AVPlayer?
+    private var activeLoader: MuneResourceLoader?
+    private var timeObserver: Any?
+    private var itemEndObserver: NSObjectProtocol?
+    private var itemFailObserver: NSObjectProtocol?
+    private var lyricTimer: Timer?
+    private var sleepTimer: Timer?
+    private var lyricClock = LyricClock()
+
+    private var loadGeneration: Int = 0
+    private var currentTrackBlacklist = Set<String>()
+    private var sameSourceRetried = false
+    private var seekInFlight = false
+    private var queuedSeekMs: Int64?
+    private var lastWatchdogPosMs: Int64 = 0
+    private var lastWatchdogAdvanceAt = Date()
+    private var trackedPlayCountSent = false
+    private var accumulatedListenMs: Int64 = 0
+    private var lastListenTickAt = Date()
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var remoteConfigured = false
+    private var currentArtwork: MPMediaItemArtwork?
+
+    init(
+        prefs: AppPreferences,
+        pluginManager: PluginManager,
+        statsStore: ListeningStatsStore,
+        onHistory: @escaping (Song) -> Void,
+        onLog: @escaping (String, String) -> Void,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.prefs = prefs
+        self.pluginManager = pluginManager
+        self.statsStore = statsStore
+        self.onHistory = onHistory
+        self.onLog = onLog
+        self.onToast = onToast
+
+        restorePersistedState()
+        configureAudioSession()
+        configureRemoteCommands()
+        observeAudioNotifications()
+        startLyricClockLoop()
+    }
+
+    deinit {
+        cleanupPlayerObservers()
+        lyricTimer?.invalidate()
+        sleepTimer?.invalidate()
+    }
+
+    private func restorePersistedState() {
+        let st = prefs.loadPlayerState()
+        ui.queue = st.queue
+        ui.currentIndex = (st.currentIndex >= 0 && st.currentIndex < st.queue.count) ? st.currentIndex : -1
+        ui.playMode = st.playMode
+        ui.playbackSpeed = max(0.5, min(st.playbackSpeed, 2.0))
+        ui.desiredQuality = st.desiredQuality
+        ui.sourceMode = st.sourceMode
+        progress.positionMs = max(0, st.positionMs)
+        progress.durationMs = ui.currentSong?.durationMs ?? 0
+    }
+
+    func persistState() {
+        let st = PersistedPlayerState(
+            queue: ui.queue,
+            currentIndex: ui.currentIndex,
+            positionMs: progress.positionMs,
+            playMode: ui.playMode,
+            playbackSpeed: ui.playbackSpeed,
+            volume: 1.0,
+            desiredQuality: ui.desiredQuality,
+            sourceMode: ui.sourceMode
+        )
+        prefs.savePlayerState(st)
+    }
+
+    // MARK: - Playback Controls
+
+    func playQueue(_ songs: [Song], startIndex: Int = 0) {
+        guard !songs.isEmpty else { return }
+        ui.queue = songs
+        let clamped = max(0, min(startIndex, songs.count - 1))
+        ui.currentIndex = clamped
+        currentTrackBlacklist.removeAll()
+        sameSourceRetried = false
+        startTrack(songs[clamped], seekToMs: 0, autoPlay: true)
+    }
+
+    func playSong(_ song: Song) {
+        if let existing = ui.queue.firstIndex(where: { $0.stableKey == song.stableKey }) {
+            ui.currentIndex = existing
+        } else {
+            ui.queue.append(song)
+            ui.currentIndex = ui.queue.count - 1
+        }
+        currentTrackBlacklist.removeAll()
+        sameSourceRetried = false
+        startTrack(song, seekToMs: 0, autoPlay: true)
+    }
+
+    func enqueueNext(_ song: Song) {
+        if ui.queue.isEmpty {
+            playSong(song)
+            return
+        }
+        ui.queue.removeAll { $0.stableKey == song.stableKey }
+        let insertIdx = min(ui.currentIndex + 1, ui.queue.count)
+        ui.queue.insert(song, at: insertIdx)
+        onToast("已加入下一首播放")
+        persistState()
+    }
+
+    func moveQueueItem(from source: IndexSet, to destination: Int) {
+        let currentKey = ui.currentSong?.stableKey
+        ui.queue.move(fromOffsets: source, toOffset: destination)
+        if let key = currentKey, let newIdx = ui.queue.firstIndex(where: { $0.stableKey == key }) {
+            ui.currentIndex = newIdx
+        }
+        persistState()
+    }
+
+    func removeQueueItem(at index: Int) {
+        guard index >= 0 && index < ui.queue.count else { return }
+        let removingCurrent = index == ui.currentIndex
+        ui.queue.remove(at: index)
+        if ui.queue.isEmpty {
+            stop()
+            ui.currentIndex = -1
+        } else if removingCurrent {
+            let nextIdx = min(index, ui.queue.count - 1)
+            ui.currentIndex = nextIdx
+            startTrack(ui.queue[nextIdx], seekToMs: 0, autoPlay: ui.isPlaying)
+        } else if index < ui.currentIndex {
+            ui.currentIndex -= 1
+        }
+        persistState()
+    }
+
+    func clearQueue() {
+        stop()
+        ui.queue = []
+        ui.currentIndex = -1
+        ui.currentLyrics = nil
+        ui.lyricLines = []
+        persistState()
+    }
+
+    func togglePlayPause() {
+        guard let song = ui.currentSong else { return }
+        if player == nil {
+            startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
+            return
+        }
+        if ui.status == .playing {
+            flushPartialListen(song)
+            player?.pause()
+            ui.status = .paused
+            syncLyricClock(isPlaying: false, isBuffering: false)
+            updateNowPlayingInfo()
+            persistState()
+        } else {
+            activateAudioSession()
+            player?.play()
+            player?.rate = ui.playbackSpeed
+            ui.status = .playing
+            lastListenTickAt = Date()
+            lastWatchdogAdvanceAt = Date()
+            syncLyricClock(isPlaying: true, isBuffering: progress.isBuffering)
+            updateNowPlayingInfo()
+        }
+    }
+
+    func pauseForInterruption() {
+        guard ui.status == .playing else { return }
+        if let song = ui.currentSong { flushPartialListen(song) }
+        player?.pause()
+        ui.status = .paused
+        syncLyricClock(isPlaying: false, isBuffering: false)
+        updateNowPlayingInfo()
+    }
+
+    func stop() {
+        if let song = ui.currentSong { flushPartialListen(song) }
+        loadGeneration += 1
+        cleanupPlayerObservers()
+        player?.pause()
+        player = nil
+        activeLoader?.invalidate()
+        activeLoader = nil
+        ui.status = .idle
+        progress.positionMs = 0
+        progress.isBuffering = false
+        syncLyricClock(isPlaying: false, isBuffering: false)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    func next(userInitiated: Bool = true) {
+        guard !ui.queue.isEmpty else { return }
+        if !userInitiated && ui.playMode == .single, let current = ui.currentSong {
+            currentTrackBlacklist.removeAll()
+            sameSourceRetried = false
+            startTrack(current, seekToMs: 0, autoPlay: true)
+            return
+        }
+        let nextIdx: Int
+        if ui.playMode == .shuffle && ui.queue.count > 1 {
+            var candidate = Int.random(in: 0..<ui.queue.count)
+            if candidate == ui.currentIndex { candidate = (candidate + 1) % ui.queue.count }
+            nextIdx = candidate
+        } else {
+            nextIdx = (ui.currentIndex + 1) % ui.queue.count
+        }
+        ui.currentIndex = nextIdx
+        currentTrackBlacklist.removeAll()
+        sameSourceRetried = false
+        startTrack(ui.queue[nextIdx], seekToMs: 0, autoPlay: true)
+    }
+
+    func previous() {
+        guard !ui.queue.isEmpty else { return }
+        if progress.positionMs > 4_000 {
+            seek(toMs: 0)
+            return
+        }
+        let prevIdx = (ui.currentIndex - 1 + ui.queue.count) % ui.queue.count
+        ui.currentIndex = prevIdx
+        currentTrackBlacklist.removeAll()
+        sameSourceRetried = false
+        startTrack(ui.queue[prevIdx], seekToMs: 0, autoPlay: true)
+    }
+
+    func cyclePlayMode() {
+        ui.playMode = ui.playMode.next()
+        persistState()
+    }
+
+    func setPlaybackSpeed(_ speed: Float) {
+        let clamped = max(0.5, min(speed, 2.0))
+        ui.playbackSpeed = clamped
+        if ui.status == .playing {
+            player?.rate = clamped
+        }
+        syncLyricClock(isPlaying: ui.status == .playing, isBuffering: progress.isBuffering)
+        updateNowPlayingInfo()
+        persistState()
+    }
+
+    func setDesiredQuality(_ quality: AudioQuality) {
+        ui.desiredQuality = quality
+        persistState()
+        if let song = ui.currentSong {
+            let pos = progress.positionMs
+            startTrack(song, seekToMs: pos, autoPlay: ui.status == .playing)
+        }
+    }
+
+    func setSourceMode(_ mode: SourceSelectionMode) {
+        ui.sourceMode = mode
+        persistState()
+    }
+
+    func seek(toMs targetMs: Int64) {
+        let dur = max(progress.durationMs, ui.currentSong?.durationMs ?? 0)
+        let safeMs = dur > 0 ? max(0, min(targetMs, dur)) : max(0, targetMs)
+        progress.positionMs = safeMs
+        syncLyricClock(isPlaying: ui.status == .playing, isBuffering: true)
+        guard let player = player else { return }
+
+        if seekInFlight {
+            queuedSeekMs = safeMs
+            return
+        }
+        performSerialSeek(player: player, targetMs: safeMs)
+    }
+
+    private func performSerialSeek(player: AVPlayer, targetMs: Int64) {
+        seekInFlight = true
+        let cmTime = CMTime(value: targetMs, timescale: 1000)
+        player.seek(to: cmTime, toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.seekInFlight = false
+                if let next = self.queuedSeekMs {
+                    self.queuedSeekMs = nil
+                    if let curPlayer = self.player {
+                        self.performSerialSeek(player: curPlayer, targetMs: next)
+                    }
+                } else {
+                    self.syncLyricClock(isPlaying: self.ui.status == .playing, isBuffering: false)
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+
+    // MARK: - Source Switching
+
+    func findCandidatesForCurrent() async -> [AudioCandidate] {
+        guard let song = ui.currentSong else { return [] }
+        return await sourceSwitcher.findCandidates(song: song, quality: ui.desiredQuality, pluginManager: pluginManager)
+    }
+
+    func switchToCandidate(_ candidate: AudioCandidate) async -> Bool {
+        guard let stream = await sourceSwitcher.resolveSpecificCandidate(candidate, pluginManager: pluginManager) else {
+            onToast("该音源解析失败，已保持当前播放")
+            return false
+        }
+        let targetPos = abs(candidate.song.durationMs - (ui.currentSong?.durationMs ?? 0)) <= 15_000 ? progress.positionMs : 0
+        await MainActor.run {
+            self.loadGeneration += 1
+            let gen = self.loadGeneration
+            self.ui.activeSourceLabel = stream.sourceLabel
+            self.ui.status = .loading
+            self.prepareAndPlay(stream: stream, song: candidate.song, seekToMs: targetPos, autoPlay: true, generation: gen)
+        }
+        return true
+    }
+
+    // MARK: - Sleep Timer
+
+    func startSleepTimer(minutes: Int) {
+        sleepTimer?.invalidate()
+        guard minutes > 0 else {
+            ui.sleepTimerRemainingSec = 0
+            return
+        }
+        ui.sleepTimerRemainingSec = minutes * 60
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+            guard let self = self else {
+                t.invalidate()
+                return
+            }
+            if self.ui.sleepTimerRemainingSec <= 1 {
+                t.invalidate()
+                self.sleepTimer = nil
+                self.ui.sleepTimerRemainingSec = 0
+                if self.ui.status == .playing { self.togglePlayPause() }
+                self.onToast("定时睡眠已到达，已暂停播放")
+            } else {
+                self.ui.sleepTimerRemainingSec -= 1
+            }
+        }
+    }
+
+    // MARK: - Internal Loading & Stability
+
+    private func startTrack(_ song: Song, seekToMs: Int64, autoPlay: Bool) {
+        if let prev = ui.currentSong, prev.stableKey != song.stableKey {
+            flushPartialListen(prev)
+        }
+        loadGeneration += 1
+        let gen = loadGeneration
+        trackedPlayCountSent = false
+        accumulatedListenMs = 0
+        lastListenTickAt = Date()
+        lastWatchdogPosMs = seekToMs
+        lastWatchdogAdvanceAt = Date()
+        currentArtwork = nil
+
+        ui.status = .loading
+        ui.errorMessage = ""
+        ui.activeSourceLabel = ""
+        progress.positionMs = seekToMs
+        progress.durationMs = song.durationMs
+        progress.isBuffering = true
+        syncLyricClock(isPlaying: false, isBuffering: true)
+        onHistory(song)
+        persistState()
+        updateNowPlayingInfo()
+        fetchArtworkIfNeeded(for: song)
+
+        // 先读取缓存歌词实现 0 延迟上屏
+        if let cachedLrc = sourceSwitcher.getCachedLyrics(songKey: song.stableKey) {
+            ui.currentLyrics = cachedLrc
+            ui.lyricLines = cachedLrc.lines
+        } else {
+            ui.currentLyrics = nil
+            ui.lyricLines = []
+        }
+
+        beginBgTask()
+        Task { [weak self] in
+            guard let self = self else { return }
+            // 1. 先检查离线下载文件
+            if let dl = self.prefs.loadDownloads().first(where: { $0.song.stableKey == song.stableKey }),
+               FileManager.default.fileExists(atPath: dl.filePath) {
+                let localUrl = URL(fileURLWithPath: dl.filePath)
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.ui.activeSourceLabel = "本地下载"
+                    self.playLocalFile(localUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+                    self.endBgTask()
+                }
+                self.loadLyricsAsync(for: song, generation: gen)
+                return
+            }
+
+            // 2. 检查 LRU 缓存池
+            let cacheKey = AudioCacheManager.shared.cacheKey(for: song.stableKey, quality: self.ui.desiredQuality.apiValue)
+            if let cachedUrl = AudioCacheManager.shared.cachedFileUrl(forKey: cacheKey) {
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.ui.activeSourceLabel = "缓存命中"
+                    self.playLocalFile(cachedUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+                    self.endBgTask()
+                }
+                self.loadLyricsAsync(for: song, generation: gen)
+                self.prefetchNextTrack()
+                return
+            }
+
+            // 3. 在线解析播放链接（含 15 分钟缓存与并发回退）
+            guard let stream = await self.sourceSwitcher.resolveAudio(
+                song: song,
+                quality: self.ui.desiredQuality,
+                mode: self.ui.sourceMode,
+                pluginManager: self.pluginManager,
+                blacklistLabels: self.currentTrackBlacklist
+            ) else {
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.ui.status = .error
+                    self.ui.errorMessage = "未找到可用音源，请检查插件或洛雪音源脚本"
+                    self.progress.isBuffering = false
+                    self.onLog("error", "[\(song.title)] 未解析到可用音频链接")
+                    self.endBgTask()
+                }
+                return
+            }
+
+            await MainActor.run {
+                guard self.loadGeneration == gen else { return }
+                self.ui.activeSourceLabel = stream.sourceLabel
+                self.prepareAndPlay(stream: stream, song: song, seekToMs: seekToMs, autoPlay: autoPlay, generation: gen)
+                self.endBgTask()
+            }
+            self.loadLyricsAsync(for: song, generation: gen)
+            self.prefetchNextTrack()
+        }
+    }
+
+    private func prepareAndPlay(stream: ResolvedAudioStream, song: Song, seekToMs: Int64, autoPlay: Bool, generation gen: Int) {
+        let cacheKey = AudioCacheManager.shared.cacheKey(for: song.stableKey, quality: ui.desiredQuality.apiValue)
+
+        // 若为加密流（QMC / Qishui），下载并解密到本地缓存后播本地文件
+        if let scheme = ContentDecryption.schemeOfUrl(stream.url),
+           let key = ContentDecryption.extractAudioKey(stream.url) {
+            let cleanUrl = ContentDecryption.stripFragmentUrl(stream.url)
+            Task { [weak self] in
+                guard let self = self else { return }
+                do {
+                    let (raw, _) = try await NativeNetProvider.shared.downloadData(url: cleanUrl, headers: stream.headers, timeoutSec: 60)
+                    let decrypted = try ContentDecryption.decryptAudio(raw, scheme: scheme, key: key)
+                    let localUrl = try AudioCacheManager.shared.saveCachedAudio(decrypted, forKey: cacheKey)
+                    await MainActor.run {
+                        guard self.loadGeneration == gen else { return }
+                        self.playLocalFile(localUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard self.loadGeneration == gen else { return }
+                        self.handlePlaybackFailure(song: song, reason: "解密播放失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
+
+        guard let url = URL(string: stream.url) else {
+            handlePlaybackFailure(song: song, reason: "音频链接格式无效")
+            return
+        }
+
+        cleanupPlayerObservers()
+        activeLoader?.invalidate()
+        activeLoader = nil
+
+        let item: AVPlayerItem
+        if !stream.headers.isEmpty || prefs.streamCacheEnabled {
+            if let rewritten = MuneResourceLoader.rewriteUrl(url) {
+                let loader = MuneResourceLoader(
+                    originalUrl: url,
+                    headers: stream.headers,
+                    cacheKey: cacheKey,
+                    cacheEnabled: prefs.streamCacheEnabled
+                )
+                let asset = AVURLAsset(url: rewritten)
+                asset.resourceLoader.setDelegate(loader, queue: DispatchQueue.global(qos: .userInitiated))
+                self.activeLoader = loader
+                item = AVPlayerItem(asset: asset)
+            } else {
+                item = AVPlayerItem(url: url)
+            }
+        } else {
+            item = AVPlayerItem(url: url)
+        }
+
+        attachAndPlayItem(item, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+    }
+
+    private func playLocalFile(_ fileUrl: URL, song: Song, seekToMs: Int64, autoPlay: Bool) {
+        cleanupPlayerObservers()
+        activeLoader?.invalidate()
+        activeLoader = nil
+        let item = AVPlayerItem(url: fileUrl)
+        attachAndPlayItem(item, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+    }
+
+    private func attachAndPlayItem(_ item: AVPlayerItem, song: Song, seekToMs: Int64, autoPlay: Bool) {
+        activateAudioSession()
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
+        self.player = p
+        self.seekInFlight = false
+        self.queuedSeekMs = nil
+
+        itemEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            self?.next(userInitiated: false)
+        }
+        itemFailObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断"
+            self?.handlePlaybackFailure(song: song, reason: err)
+        }
+
+        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 250, timescale: 1000), queue: .main) { [weak self] time in
+            guard let self = self, let curItem = self.player?.currentItem else { return }
+            let sec = CMTimeGetSeconds(time)
+            if sec.isFinite && sec >= 0 {
+                let posMs = Int64(sec * 1000)
+                if !self.seekInFlight {
+                    self.progress.positionMs = posMs
+                }
+                let durSec = CMTimeGetSeconds(curItem.duration)
+                if durSec.isFinite && durSec > 0 {
+                    self.progress.durationMs = Int64(durSec * 1000)
+                }
+                let buffering = self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self.progress.isBuffering = buffering
+                if self.ui.status == .playing || self.ui.status == .loading {
+                    if !buffering && posMs >= 0 {
+                        self.ui.status = .playing
+                    }
+                }
+                if let range = curItem.loadedTimeRanges.first?.timeRangeValue, self.progress.durationMs > 0 {
+                    let loadedSec = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+                    if loadedSec.isFinite {
+                        self.progress.bufferedFraction = min(1.0, max(0, loadedSec * 1000.0 / Double(self.progress.durationMs)))
+                    }
+                }
+
+                // 统计累计播放时长
+                let now = Date()
+                if self.ui.status == .playing && !buffering {
+                    let delta = Int64(now.timeIntervalSince(self.lastListenTickAt) * 1000)
+                    if delta > 0 && delta < 3000 {
+                        self.accumulatedListenMs += delta
+                    }
+                    if !self.trackedPlayCountSent && self.accumulatedListenMs >= 10_000 {
+                        self.trackedPlayCountSent = true
+                        self.statsStore.recordListen(song: song, durationMs: 0, countAsPlay: true)
+                    }
+                }
+                self.lastListenTickAt = now
+
+                // 看门狗：累计位移 >= 100ms 更新锚点；超时未推进触发恢复
+                if abs(posMs - self.lastWatchdogPosMs) >= 100 {
+                    self.lastWatchdogPosMs = posMs
+                    self.lastWatchdogAdvanceAt = now
+                } else if self.ui.status == .playing && !self.seekInFlight {
+                    let stalledSec = now.timeIntervalSince(self.lastWatchdogAdvanceAt)
+                    let threshold = buffering ? 12.0 : 15.0
+                    if stalledSec >= threshold {
+                        self.onLog("warn", "[\(song.title)] 看门狗触发（停滞 \(Int(stalledSec))s），尝试恢复播放")
+                        self.lastWatchdogAdvanceAt = now
+                        self.handlePlaybackFailure(song: song, reason: "播放缓冲超时")
+                    }
+                }
+
+                self.syncLyricClock(isPlaying: self.ui.status == .playing, isBuffering: buffering)
+            }
+        }
+
+        if seekToMs > 0 {
+            performSerialSeek(player: p, targetMs: seekToMs)
+        }
+        if autoPlay {
+            p.play()
+            p.rate = ui.playbackSpeed
+            ui.status = .playing
+        } else {
+            ui.status = .paused
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func handlePlaybackFailure(song: Song, reason: String) {
+        onLog("warn", "[\(song.title)] 播放异常（音源：\(ui.activeSourceLabel)）：\(reason)")
+        // 若已播 >= 3s 且未做同源重试，先同源原地续播 1 次
+        if progress.positionMs >= 3000 && !sameSourceRetried {
+            sameSourceRetried = true
+            startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
+            return
+        }
+        // 否则拉黑当前音源并尝试切换备用音源
+        if !ui.activeSourceLabel.isEmpty {
+            currentTrackBlacklist.insert(ui.activeSourceLabel)
+            sourceSwitcher.invalidateStream(songKey: song.stableKey, quality: ui.desiredQuality)
+        }
+        if currentTrackBlacklist.count <= 4 {
+            onToast("当前音源不可用，正在自动切换备用源…")
+            startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
+        } else {
+            ui.status = .error
+            ui.errorMessage = reason
+            progress.isBuffering = false
+        }
+    }
+
+    private func loadLyricsAsync(for song: Song, generation gen: Int) {
+        Task { [weak self] in
+            guard let self = self else { return }
+            if let plat = self.pluginManager.platform(for: song.provider),
+               let lrc = await plat.getLyrics(song), !lrc.lines.isEmpty {
+                self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.ui.currentLyrics = lrc
+                    self.ui.lyricLines = lrc.lines
+                }
+                return
+            }
+            // 跨平台兜底歌词搜索
+            for plat in self.pluginManager.activePlatforms where plat.sourceId != song.provider && plat.canSearch() {
+                let hits = await plat.searchSongs("\(song.title) \(song.artists.first?.name ?? "")", limit: 3)
+                if let best = hits.first(where: { SourceSwitcher.scoreMatch(original: song, candidate: $0) >= 75 }),
+                   let lrc = await plat.getLyrics(best), !lrc.lines.isEmpty {
+                    self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
+                    await MainActor.run {
+                        guard self.loadGeneration == gen else { return }
+                        self.ui.currentLyrics = lrc
+                        self.ui.lyricLines = lrc.lines
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    func loadExtrasForCurrent() {
+        guard let song = ui.currentSong else { return }
+        Task { [weak self] in
+            guard let self = self, let plat = self.pluginManager.platform(for: song.provider) else { return }
+            async let commentsTask = plat.getComments(song)
+            async let similarTask = plat.getSimilarSongs(song)
+            let (hot, latest) = await commentsTask
+            let sim = await similarTask
+            await MainActor.run {
+                if self.ui.currentSong?.stableKey == song.stableKey {
+                    self.ui.commentsHot = hot
+                    self.ui.commentsLatest = latest
+                    self.ui.similarSongs = sim
+                }
+            }
+        }
+    }
+
+    private func prefetchNextTrack() {
+        guard ui.queue.count > 1 else { return }
+        let nextIdx = (ui.currentIndex + 1) % ui.queue.count
+        let nextSong = ui.queue[nextIdx]
+        Task { [weak self] in
+            guard let self = self else { return }
+            _ = await self.sourceSwitcher.resolveAudio(
+                song: nextSong,
+                quality: self.ui.desiredQuality,
+                mode: self.ui.sourceMode,
+                pluginManager: self.pluginManager
+            )
+            if self.sourceSwitcher.getCachedLyrics(songKey: nextSong.stableKey) == nil,
+               let plat = self.pluginManager.platform(for: nextSong.provider),
+               let lrc = await plat.getLyrics(nextSong), !lrc.lines.isEmpty {
+                self.sourceSwitcher.putCachedLyrics(songKey: nextSong.stableKey, lyrics: lrc)
+            }
+        }
+    }
+
+    private func flushPartialListen(_ song: Song) {
+        if accumulatedListenMs >= 2000 {
+            statsStore.recordListen(song: song, durationMs: accumulatedListenMs, countAsPlay: false)
+        }
+        accumulatedListenMs = 0
+    }
+
+    // MARK: - Lyric 33ms Interpolation Timer
+
+    private func startLyricClockLoop() {
+        lyricTimer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.ui.status == .playing || self.progress.isBuffering else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let interp = self.lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: self.prefs.lyricOffsetMs)
+            if abs(self.progress.lyricPositionMs - interp) >= 16 {
+                self.progress.lyricPositionMs = interp
+            }
+        }
+    }
+
+    private func syncLyricClock(isPlaying: Bool, isBuffering: Bool) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        lyricClock.sync(
+            positionMs: progress.positionMs,
+            isPlaying: isPlaying,
+            isBuffering: isBuffering,
+            speed: ui.playbackSpeed,
+            nowMs: nowMs
+        )
+        progress.lyricPositionMs = lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: prefs.lyricOffsetMs)
+    }
+
+    // MARK: - AudioSession & Remote Controls
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [])
+    }
+
+    private func activateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(true)
+    }
+
+    private func observeAudioNotifications() {
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .began {
+                self?.pauseForInterruption()
+            } else if let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt,
+                      AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+                self?.togglePlayPause()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+            self?.pauseForInterruption()
+        }
+    }
+
+    private func configureRemoteCommands() {
+        guard !remoteConfigured else { return }
+        remoteConfigured = true
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.addTarget { [weak self] _ in
+            guard let self = self else { return .commandFailed }
+            if self.ui.status != .playing { self.togglePlayPause() }
+            return .success
+        }
+        cc.pauseCommand.addTarget { [weak self] _ in
+            guard let self = self else { return .commandFailed }
+            if self.ui.status == .playing { self.togglePlayPause() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            self?.togglePlayPause()
+            return .success
+        }
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            self?.next(userInitiated: true)
+            return .success
+        }
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            self?.previous()
+            return .success
+        }
+        cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self = self, let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            self.seek(toMs: Int64(e.positionTime * 1000))
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let song = ui.currentSong else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: song.title,
+            MPMediaItemPropertyArtist: song.artistText,
+            MPMediaItemPropertyAlbumTitle: song.album?.name ?? "",
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(progress.positionMs) / 1000.0,
+            MPMediaItemPropertyPlaybackDuration: Double(max(progress.durationMs, song.durationMs)) / 1000.0,
+            MPNowPlayingInfoPropertyPlaybackRate: ui.status == .playing ? Double(ui.playbackSpeed) : 0.0
+        ]
+        if let art = currentArtwork {
+            info[MPMediaItemPropertyArtwork] = art
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func fetchArtworkIfNeeded(for song: Song) {
+        guard let coverStr = song.coverUrl, let url = URL(string: coverStr) else { return }
+        let key = song.stableKey
+        Task { [weak self] in
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let image = UIImage(data: data) else { return }
+            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            await MainActor.run {
+                guard self?.ui.currentSong?.stableKey == key else { return }
+                self?.currentArtwork = artwork
+                self?.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    private func cleanupPlayerObservers() {
+        if let obs = timeObserver, let p = player {
+            p.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        if let end = itemEndObserver { NotificationCenter.default.removeObserver(end) }
+        if let fail = itemFailObserver { NotificationCenter.default.removeObserver(fail) }
+        itemEndObserver = nil
+        itemFailObserver = nil
+    }
+
+    private func beginBgTask() {
+        endBgTask()
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "MuneAudioResolve") { [weak self] in
+            self?.endBgTask()
+        }
+    }
+
+    private func endBgTask() {
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+    }
+}
