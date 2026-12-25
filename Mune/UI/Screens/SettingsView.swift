@@ -14,6 +14,8 @@ struct SettingsView: View {
     @State private var webDavUser = ""
     @State private var webDavPassword = ""
     @State private var showNavSort = false
+    @State private var showPrioritySort = false
+    @State private var priorityDraft: [String] = []
     @State private var showLogs = false
     @State private var cacheBytes: Int64 = 0
     @Environment(\.munePalette) private var palette
@@ -191,6 +193,22 @@ struct SettingsView: View {
                     } label: {
                         HStack {
                             Text("一级导航顺序（拖动排序）")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+
+                    Button {
+                        var ids = app.priorityOrder
+                        for plat in pm.activePlatforms where !ids.contains(plat.sourceId) {
+                            ids.append(plat.sourceId)
+                        }
+                        priorityDraft = ids
+                        showPrioritySort = true
+                    } label: {
+                        HStack {
+                            Text("音源优先级（拖动排序）")
                             Spacer()
                             Image(systemName: "chevron.right").foregroundStyle(.secondary)
                         }
@@ -386,6 +404,39 @@ struct SettingsView: View {
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { showNavSort = false }
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showPrioritySort) {
+                NavigationStack {
+                    List {
+                        if priorityDraft.isEmpty {
+                            Text("启用插件后可拖动调整多平台音源优先级")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(priorityDraft, id: \.self) { sid in
+                                HStack(spacing: 12) {
+                                    MunePlatformBadge(provider: sid)
+                                    Text(PlatformBrandHelper.displayName(for: sid))
+                                }
+                            }
+                            .onMove { from, to in
+                                priorityDraft.move(fromOffsets: from, toOffset: to)
+                                app.updatePriorityOrder(priorityDraft)
+                            }
+                        }
+                    }
+                    .environment(\.editMode, .constant(.active))
+                    .navigationTitle("拖动排序音源优先级")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") {
+                                app.updatePriorityOrder(priorityDraft)
+                                app.showToast("已保存音源优先级（重启或刷新生效）")
+                                showPrioritySort = false
+                            }
                         }
                     }
                 }

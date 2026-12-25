@@ -86,30 +86,6 @@ jobs:
           fi
           xcodegen generate
 
-      - name: 运行 iOS 模拟器单元测试
-        run: |
-          set -e
-          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)["devices"]
-          for runtime, devs in sorted(data.items(), reverse=True):
-              if "iOS" in runtime:
-                  for d in devs:
-                      if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                          print(d["udid"])
-                          sys.exit(0)
-          sys.exit(1)
-          ')
-          echo "使用模拟器 UDID: $SIM_ID"
-          xcodebuild test \
-            -project Mune.xcodeproj \
-            -scheme Mune \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
-            -derivedDataPath build-test \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-
       - name: 编译未签名 Release iOS 应用
         run: |
           set -e
@@ -123,6 +99,39 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: 运行 iOS 模拟器单元测试
+        run: |
+          set -e
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          cands = []
+          for runtime, devs in data.items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      cands.append((runtime, d.get("name", ""), d["udid"]))
+          cands.sort(key=lambda x: (x[0], x[1]))
+          if not cands:
+              sys.exit(1)
+          print(cands[0][2])
+          ')
+          echo "使用模拟器 UDID: $SIM_ID"
+          xcrun simctl list devices available | grep "$SIM_ID" || true
+          xcodebuild test \
+            -project Mune.xcodeproj \
+            -scheme Mune \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-test \
+            -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 30 \
+            -maximum-test-execution-time-allowance 60 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
 
       - name: 打包 Mune-unsigned.ipa
         run: |

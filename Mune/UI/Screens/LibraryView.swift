@@ -26,6 +26,10 @@ struct LibraryView: View {
     @State private var showCreatePlaylist = false
     @State private var newPlaylistName = ""
     @State private var filterText = ""
+    @State private var cloudSongs: [Song] = []
+    @State private var userAlbums: [Album] = []
+    @State private var followedArtists: [Artist] = []
+    @State private var subLoading = false
     @Environment(\.munePalette) private var palette
 
     var body: some View {
@@ -254,18 +258,135 @@ struct LibraryView: View {
                                 }
                             }
                         }
-                    case .cloud, .albums, .artists:
-                        Text("登录对应音乐平台后可在详情页同步云盘 / 收藏专辑 / 关注歌手")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.textSecondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.top, 60)
-                            .padding(.horizontal, 28)
+                    case .cloud:
+                        let songs = cloudSongs.filter {
+                            filterText.isEmpty || $0.title.localizedCaseInsensitiveContains(filterText) || $0.artistText.localizedCaseInsensitiveContains(filterText)
+                        }
+                        if subLoading && songs.isEmpty {
+                            ProgressView("正在同步云盘音乐…").padding(.top, 50)
+                        } else if songs.isEmpty {
+                            Text("登录对应音乐平台后可同步云盘歌曲")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 60)
+                                .padding(.horizontal, 28)
+                        } else {
+                            ForEach(Array(songs.enumerated()), id: \.element.stableKey) { idx, song in
+                                MuneSongRow(song: song, onTap: { app.player.playQueue(songs, startIndex: idx) }, onMore: { app.playlistPickerSong = song })
+                            }
+                        }
+                    case .albums:
+                        let albs = userAlbums.filter {
+                            filterText.isEmpty || $0.title.localizedCaseInsensitiveContains(filterText) || $0.artistText.localizedCaseInsensitiveContains(filterText)
+                        }
+                        if subLoading && albs.isEmpty {
+                            ProgressView("正在加载收藏专辑…").padding(.top, 50)
+                        } else if albs.isEmpty {
+                            Text("登录对应音乐平台后可同步收藏专辑")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 60)
+                                .padding(.horizontal, 28)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 12)], spacing: 14) {
+                                ForEach(albs) { alb in
+                                    Button {
+                                        withAnimation(app.animationsEnabled ? .easeOut(duration: 0.2) : nil) {
+                                            subPage = nil
+                                        }
+                                        app.pushDetail(.album(alb))
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            MuneArtwork(urlString: alb.coverUrl, size: 120, cornerRadius: 12)
+                                            Text(alb.title).font(.caption.weight(.semibold)).foregroundStyle(palette.textPrimary).lineLimit(1)
+                                            Text(alb.artistText).font(.caption2).foregroundStyle(palette.textSecondary).lineLimit(1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 6)
+                        }
+                    case .artists:
+                        let ars = followedArtists.filter {
+                            filterText.isEmpty || $0.name.localizedCaseInsensitiveContains(filterText)
+                        }
+                        if subLoading && ars.isEmpty {
+                            ProgressView("正在加载关注歌手…").padding(.top, 50)
+                        } else if ars.isEmpty {
+                            Text("登录对应音乐平台后可同步关注歌手")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 60)
+                                .padding(.horizontal, 28)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 12)], spacing: 14) {
+                                ForEach(ars) { ar in
+                                    Button {
+                                        withAnimation(app.animationsEnabled ? .easeOut(duration: 0.2) : nil) {
+                                            subPage = nil
+                                        }
+                                        app.pushDetail(.artist(ar))
+                                    } label: {
+                                        VStack(spacing: 6) {
+                                            MuneArtwork(urlString: ar.coverUrl, size: 88, cornerRadius: 44, fallbackIcon: "person.fill")
+                                            Text(ar.name).font(.caption.weight(.semibold)).foregroundStyle(palette.textPrimary).lineLimit(1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 6)
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, bottomPadding)
             }
+        }
+        .task(id: page.rawValue) {
+            await loadSubPageData(page)
+        }
+    }
+
+    private func loadSubPageData(_ page: LibrarySubPage) async {
+        let platforms = app.pluginManager.activePlatforms
+        guard !platforms.isEmpty else { return }
+        switch page {
+        case .cloud:
+            subLoading = true
+            var list: [Song] = []
+            for plat in platforms {
+                let items = await plat.getCloudSongs()
+                list.append(contentsOf: items)
+            }
+            cloudSongs = list
+            subLoading = false
+        case .albums:
+            subLoading = true
+            var list: [Album] = []
+            for plat in platforms {
+                let items = await plat.getUserAlbums()
+                list.append(contentsOf: items)
+            }
+            userAlbums = list
+            subLoading = false
+        case .artists:
+            subLoading = true
+            var list: [Artist] = []
+            for plat in platforms {
+                let items = await plat.getFollowedArtists()
+                list.append(contentsOf: items)
+            }
+            followedArtists = list
+            subLoading = false
+        default:
+            break
         }
     }
 }

@@ -420,10 +420,16 @@ private struct LyricScrollView: View {
                                 onSeek(line.startMs)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(line.text)
-                                        .font(.system(size: isActive ? 22 : 17, weight: isActive ? .bold : .medium))
-                                        .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.45))
-                                        .multilineTextAlignment(.leading)
+                                    if isActive && !line.words.isEmpty {
+                                        Text(buildWordHighlight(line: line, positionMs: progress.lyricPositionMs))
+                                            .font(.system(size: 22, weight: .bold))
+                                            .multilineTextAlignment(.leading)
+                                    } else {
+                                        Text(line.text)
+                                            .font(.system(size: isActive ? 22 : 17, weight: isActive ? .bold : .medium))
+                                            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.45))
+                                            .multilineTextAlignment(.leading)
+                                    }
                                     if showRomanization, let roma = line.romanization, !roma.isEmpty {
                                         Text(roma)
                                             .font(.caption)
@@ -453,6 +459,17 @@ private struct LyricScrollView: View {
                 }
             }
         }
+    }
+
+    private func buildWordHighlight(line: TimedLyricLine, positionMs: Int64) -> AttributedString {
+        var result = AttributedString()
+        for word in line.words {
+            var seg = AttributedString(word.text)
+            let isLit = positionMs >= word.startMs
+            seg.foregroundColor = isLit ? .white : Color.white.opacity(0.45)
+            result.append(seg)
+        }
+        return result
     }
 }
 
