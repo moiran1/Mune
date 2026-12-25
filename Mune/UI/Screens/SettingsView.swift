@@ -19,7 +19,7 @@ struct SettingsView: View {
     @Environment(\.munePalette) private var palette
 
     var body: some View {
-        let pm = app.pluginManager
+        let pm: PluginManager = app.pluginManager
         NavigationStack {
             List {
                 // 插件与自定义音源

@@ -74,7 +74,16 @@ jobs:
           set -e
           sw_vers
           xcodebuild -version
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            mkdir -p /tmp/xcodegen
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen/xcodegen.zip; then
+              unzip -qo /tmp/xcodegen/xcodegen.zip -d /tmp/xcodegen
+              export PATH="/tmp/xcodegen/xcodegen/bin:$PATH"
+              echo "/tmp/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
           xcodegen generate
 
       - name: 运行 iOS 模拟器单元测试

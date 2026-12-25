@@ -16,7 +16,7 @@ struct NowPlayingSheet: View {
     @State private var draggingProgress: Double? = nil
 
     var body: some View {
-        let player = app.player
+        let player: PlayerController = app.player
         let ui = player.ui
         let song = ui.currentSong
 
