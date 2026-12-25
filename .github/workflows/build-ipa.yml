@@ -146,7 +146,10 @@ jobs:
           rm -rf dist
           mkdir -p dist/Payload
           cp -R build/Build/Products/Release-iphoneos/Mune.app dist/Payload/Mune.app
+          echo "=== Mune.app Bundle 内容 ==="
+          ls -la dist/Payload/Mune.app
           test -f dist/Payload/Mune.app/Info.plist
+          test -f dist/Payload/Mune.app/Assets.car
           test -f dist/Payload/Mune.app/jsc_polyfills.js
           test -f dist/Payload/Mune.app/plugin_preload.js
           test -f dist/Payload/Mune.app/lx_preload.js

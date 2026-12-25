@@ -27,12 +27,12 @@ targets:
         excludes:
           - "Info.plist"
           - "Resources/Sandbox/**"
-          - "Resources/Assets.xcassets/**"
-    resources:
-      - path: Mune/Resources/Assets.xcassets
       - path: Mune/Resources/Sandbox/plugin_preload.js
+        buildPhase: resources
       - path: Mune/Resources/Sandbox/lx_preload.js
+        buildPhase: resources
       - path: Mune/Resources/Sandbox/jsc_polyfills.js
+        buildPhase: resources
     dependencies:
       - sdk: libz.tbd
       - sdk: JavaScriptCore.framework
