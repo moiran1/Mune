@@ -27,9 +27,9 @@ permissions:
   contents: write
 
 jobs:
-  unit-tests:
-    name: iOS Simulator Unit Tests
-    runs-on: macos-15
+  build-and-test:
+    name: Test & Build Unsigned IPA
+    runs-on: macos-14
 
     steps:
       - name: 检出代码
@@ -38,6 +38,7 @@ jobs:
       - name: 安装 XcodeGen 并生成工程
         run: |
           set -e
+          xcodebuild -version
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
 
@@ -64,21 +65,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
-
-  build-ipa:
-    name: Build Unsigned IPA
-    needs: unit-tests
-    runs-on: macos-15
-
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 XcodeGen 并生成工程
-        run: |
-          set -e
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-          xcodegen generate
 
       - name: 编译未签名 Release iOS 应用
         run: |
@@ -133,9 +119,7 @@ jobs:
             ' CHANGELOG.md > "$NOTES_FILE"
           fi
           if [ ! -s "$NOTES_FILE" ]; then
-            cat > "$NOTES_FILE" <<EOF
-          Mune iOS 未签名 IPA 构建产物（提交：\`$GITHUB_SHA\`），适用于 iOS 17.0+ 设备侧载安装（TrollStore / SideStore / AltStore / 自签工具）。
-          EOF
+            printf 'Mune iOS 未签名 IPA 构建产物（提交：`%s`），适用于 iOS 17.0+ 设备侧载安装（TrollStore / SideStore / AltStore / 自签工具）。\n' "$GITHUB_SHA" > "$NOTES_FILE"
           fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
