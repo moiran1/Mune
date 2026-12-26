@@ -22,6 +22,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "0.4.3",
+          "buildVersion": "403",
+          "date": "2026-12-26",
+          "localizedDescription": "同步三端热修复与安全/歌词加固：修复 bitrate kbps/bps 单位误判及 durationMs 防御换算；消除原平台重复请求并限制并发（1.5s 独占窗口、直连 LX 限 3、跨平台仅在直连失败后按前 2 平台 × 前 2 LX 限并发 3）；统一版本错配惩罚 -25；修复 LoginModal 双发 createQr 与搜索竞态（P-02）；补齐插件 ID/路径穿越校验（C-06）、ZIP 200 条目/50MB 防护（C-10）及 SecRandomCopyBytes 返回校验（C-15）；增强长尾奏歌词归一化、>4s 间奏呼吸点、句尾渐暗、单曲独立歌词偏移与跨平台时长差异热换歌词。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.4.3/Mune-unsigned.ipa",
+          "size": 2376959,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.4.2",
           "buildVersion": "402",
           "date": "2026-12-26",
