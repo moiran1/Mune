@@ -3,54 +3,43 @@
 ## 1. 当前基线
 - **仓库**：https://github.com/moiran1/Mune （公开，AGPL-3.0-or-later）
 - **分支**：`main`
-- **当前版本 / Tag**：`v0.2.0`（`MARKETING_VERSION: 0.2.0`, `CURRENT_PROJECT_VERSION: 200`）
-- **发布代码提交**：`075b277`
-- **GitHub Release**：https://github.com/moiran1/Mune/releases/tag/v0.2.0
-- **直接下载**：https://github.com/moiran1/Mune/releases/download/v0.2.0/Mune-unsigned.ipa
-- **产物规格**：`Mune-unsigned.ipa`（`1,957,990` 字节 / 约 `1.87 MiB`，未签名，适用于 iOS 17.0+ 设备侧载安装）
-- **Release Asset SHA256**：`b5ba945ca4a65217422434b14110717db6081090fd9618eaf5820df0b7317327`
-- **Push 构建 SHA256（`075b277`）**：`f01fc21a38f4829b5c1737fd3964310dd82eddca79cbbe6a86cd2abebeb15367`
+- **当前版本 / Tag**：`v0.3.0`（`MARKETING_VERSION: 0.3.0`, `CURRENT_PROJECT_VERSION: 300`）
+- **发布代码提交**：`9274d4a`
+- **GitHub Release**：https://github.com/moiran1/Mune/releases/tag/v0.3.0
+- **直接下载**：https://github.com/moiran1/Mune/releases/download/v0.3.0/Mune-unsigned.ipa
+- **产物规格**：`Mune-unsigned.ipa`（`2,115,875` 字节 / 约 `2.02 MiB`，未签名，适用于 iOS 17.0+ 设备侧载安装）
+- **Release Asset SHA256**：`4e9f9c000f67dbd5508492e938422dee0ff730cb727f245807560aba2d12401b`
+- **Push 构建 SHA256（`9274d4a`）**：`55ffa3324526e2781479e9c85ebe4655e40d335b3f50830aab04173652bfd29e`
 
 ## 2. CI 与测试记录
-- **Push CI (`075b277`)**：Run `51879761350` — `success`（`Lint Sandbox JS & Assets` + `Test & Build Unsigned IPA` 全绿）
-- **Release CI (`v0.2.0`)**：Run `51880554629` — `success`（全步骤绿灯，已自动发布 Release 与上传 `Mune-unsigned.ipa`）
-- **核心与 JSC 沙箱测试（`scripts/run_core_tests.swift`）**：**59 通过，0 失败**
-  - 在 `v0.1.0` 40 条测试基础上新增：SemVer 与 `PluginUpdateChecker` 多源选最高版本、`PlaybackSliderMath` 点击与边界钳制、`AudioCacheManager` 写入/统计/清理归零、`LocalTasteRecommender` 预设/勾选状态转移/平台歌单种子与去重分离/摘要格式化、`PluginManager.stripBom` UTF-8 BOM 剥离。
+- **Push CI (`9274d4a`)**：Run `51885276890` — `success`（`Lint Sandbox JS & Assets` + `Test & Build Unsigned IPA` 全绿）
+- **Release CI (`v0.3.0`)**：Run `51886128420` — `success`（全步骤绿灯，已自动发布 Release 与上传 `Mune-unsigned.ipa`）
+- **核心与 JSC 沙箱测试（`scripts/run_core_tests.swift`）**：**92 通过，0 失败**
+  - 在 `v0.2.0` 59 条测试基础上新增 33 条：`ImageURLNormalizer`（网易云 HTTPS 升级/保留 `imageView` 查询参数不转义/防盗链 Referer/QQ `R300x300M000` 档位/酷狗 `{size}`）、`NeteaseCDNHost`（`m7↔m7c`、`m801↔m801c` 孪生容灾与恢复）、`AudioStreamValidator`（显式试听/URL 标记/30s 短时长/低码率/小文件/运行时隐瞒试听/HTML 与 403 拒绝/LX 降档链/DJ 与 Live 版本防误配）、`SourceSwitcher`（正版高于 DJ 翻唱、就绪度 3/2/1/0、接续进度判定、智能推荐降序排序）。
 - **Bundle 完整性校验**：确认 `Mune.app` 内含 `Mune` 可执行文件、`Info.plist`、`Assets.car`、`AppIcon60x60@2x.png`、`AppIcon76x76@2x~ipad.png`、`jsc_polyfills.js`、`plugin_preload.js`、`lx_preload.js`。
 
-## 3. `v0.2.0` 真机反馈 10 项修复对照
-| # | 用户反馈问题 | 本版修复方案 |
+## 3. `v0.3.0` 三端融合升级与问题修复对照
+| # | 用户反馈问题 | 本版根因与修复方案 |
 |---|---|---|
-| 1 | 音源点击「打开」无反应 | 用原生 `UIDocumentPickerViewController`（`asCopy: true` + `UTType.item`）替代 `.fileImporter`，支持多选、`NSFileCoordinator` 回退与 UTF-8 BOM 剥离 |
-| 2 | 播放页显示异常，仅显示一小部分 | 将 `FluidAmbientBackground` 收敛至 `GeometryReader` + 严格裁剪容器并置于前景背景层，阻止 `AsyncImage.scaledToFill()` 撑宽全屏页 |
-| 3 | 切歌后歌词加载较慢 | 切歌时立即与音频取链并发发起 `loadLyricsAsync`，跨平台兜底改用 `withTaskGroup` 并发竞速并在首个命中后取消其余任务 |
-| 4 | 需要设置页二级菜单 | 重构为鸿蒙版风格 5 张卡片入口（播放与外观 / 音源匹配优先级 / 平台账号管理 / 插件与自定义音源 / 存储、备份与日志），滑入不透明子页并动态读取版本号 |
-| 5 | 导入插件源后无法自选安装且缺自动更新 | 导入 JSON 源仅订阅并拉取目录供按需勾选安装；新增 `PluginUpdateChecker` 支持启动静默检查、更新提示横幅、单条/一键更新及开关 |
-| 6 | 长时间加载并提示无有效音源，点播放又可播 | 明文 HTTP/HTTPS 流式直连原生 `AVURLAsset`（透传请求头），增加 `AVPlayerItem.status` KVO 与真实缓冲看门狗；失败清理旧实例，点播放清黑名单重试 |
-| 7 | 缓存占用一直显示 0KB | 在线播放超过 2.5s 后后台下载完整音频写入磁盘缓存并触发 `onCacheChanged` 实时刷新体积与曲目数，设置页提供手动刷新与清理 |
-| 8 | 进度条无法点击跳转 | 重写 `PlaybackSliderBar`（`GeometryReader` + `DragGesture(minimumDistance: 0)` + `PlaybackSliderMath`），支持点击直跳、拖动预览与缓冲轨展示 |
-| 9 | 推荐页筛选不完善 | 升级为 3 分段弹窗（数据源 / 歌单控制 / 召回平台），支持仅本地/仅平台/混合预设、逐歌单参考与去重双开关、摘要条、平台胶囊、加载更多/换一批与保存自动刷新 |
-| 10 | 首页歌曲右侧只有加入歌单按钮 | 首页新增「排行榜」分区并记忆分区；全站（首页/推荐/搜索/详情/音乐库）右侧按钮统一升级为 `SongActionModal`（下一首/喜欢/加歌单/下载/歌手/专辑/不感兴趣） |
+| 1 | 播放页上下有黑边（露底页） | `NowPlayingSheet` 原被包裹在 `GeometryReader` 安全区内。已提升至 `MainShellView` 最外层 `ZStack`，`FluidAmbientBackground` `.ignoresSafeArea()` 铺满整屏，并升级双层柔亮流光 + 顶部居中拖拽条（下拉关闭）+ 歌词上下渐隐遮罩与发光当前行（`26pt bold`） |
+| 2 | 网易云封面加载不出来 | 原 `AsyncImage` 缺少防盗链 `Referer`/`User-Agent`、未升级 HTTPS 且易被列表滚动取消。已新建 `ImageURLNormalizer`（逐字节保留网易云 `imageView` 查询参数不转义、QQ 固定 `R` 档位保留 `M000`、酷狗 `{size}`、多候选回退）+ `MuneImageCache`（内存 `NSCache` + 128MB 磁盘 LRU + 请求合并）+ `ScriptPlatform.extractCoverUrl` 兜底字段；`MuneArtwork`、流光背景与锁屏封面全站替换 |
+| 3 | 默认匹配不完整/受限音源 & 换源页未对齐鸿蒙 | 新建 `AudioStreamValidator` 与 `Range: bytes=0-41` 轻量探测（3s），拦截 `freeTrialInfo`/试听 URL/短时长/低码率 `<96k`/小文件 `<450KB`/HTML 错误页，并在 `AVPlayerItem.readyToPlay` 二次校验实际时长；`SourceSwitcher` 并行直连 LX 质量阶梯与 3 路并发跨平台搜索，支持外源通过跨平台匹配 ID 驱动 LX 解链；`SourceSwitcherModal` 1:1 对齐鸿蒙 `SourceSwitcherSheet.ets`（标签栏状态、打开自动并发检索、彩色状态胶囊、原子切源不断原曲） |
+| 4 | 多方学习三端播放与加载机制 | 移植 iOS 原版 Coda `NeteaseCDNHost` 孪生域名容灾与 `playsAsWholeFile` 整文件下载兜底；融合鸿蒙版并发度 3 短超时搜索、就绪度分层与版本修饰词防误配惩罚；借鉴安卓版 `ExoPlayer` 预缓冲思路设 `preferredForwardBufferDuration = 12` 与 `AVPlayerItemPlaybackStalled` 自动微卡顿恢复，以及 10 分钟跨平台同曲匹配缓存 |
 
 ## 4. 历史版本
+- `v0.2.0`（`075b277`）：https://github.com/moiran1/Mune/releases/tag/v0.2.0 （`1,957,990` 字节，Push CI `51879761350`，Release CI `51880554629`，59 通过 0 失败）
 - `v0.1.0`（`fa39f94`）：https://github.com/moiran1/Mune/releases/tag/v0.1.0 （`1,689,234` 字节，Push CI `51838995074`，Release CI `51840038891`，40 通过 0 失败）
 
-## 5. 已规避的 CI / 工程坑点
-1. GitHub Actions 在 2026-12 期间 arm64 池（`macos-15` / `macos-latest`）容量紧张且 `macos-14` 已退役，切换到 `macos-26-intel` 后稳定获取 Runner。
-2. `macos-26-intel` 上 Homebrew 安装 XcodeGen 较慢且 iOS 26.5 Simulator 启动易挂死：改为直下预编译 `xcodegen.zip`（2 秒完成），并用 macOS 原生 `swiftc` 毫秒级运行 `scripts/run_core_tests.swift`。
-3. XcodeGen Target 不支持顶层 `resources:` 键：改为在 `sources:` 中显式配置 `buildPhase: resources` 并保留 `Assets.xcassets`，CI 强校验 `Assets.car` 与 3 个沙箱 JS。
+## 5. 待真机回归验证清单
+1. 覆盖安装 `v0.3.0` 未签名 IPA，打开全屏播放页核验上下黑边与露底彻底消失，流光背景通透且下拉拖拽条可关闭。
+2. 浏览网易云歌单、推荐页、播放页与锁屏，确认网易云封面正常加载且列表快速滚动不闪烁裂图。
+3. 播放 VIP/受限/Apple Music 歌曲，确认自动跳过 30s 试听优先切到完整音源，并验证右上角换源页（智能推荐/平台状态/自定义音源跨平台 LX 联动/原子切源不断原曲）。
+4. 弱网或连续切歌体验预缓冲、CDN 容灾与整文件解析兜底稳定性。
 
-## 6. 待真机回归验证清单
-1. 覆盖安装 `v0.2.0` 未签名 IPA，验证「文件」导入带空格/中文/BOM 的 `.js` 音源与多选导入是否一次成功。
-2. 打开全屏播放页核验封面、标题、控制栏与流光背景均严格对齐屏幕宽度，无偏移裁剪。
-3. 验证切歌起播速度、误报「无有效音源」是否消除、点击进度条任意位置是否立即跳转。
-4. 听歌超过 5 秒后进入「设置 → 存储、备份与日志」核验缓存占用与曲目数正常增长。
-5. 验证设置页 5 个二级菜单、插件源拉取按需安装与更新检查、推荐页 3 分段筛选及全站歌曲更多操作菜单。
-
-## 7. 关键目录
+## 6. 关键目录
 - `project.yml` — XcodeGen 唯一工程事实源
 - `.github/workflows/build-ipa.yml` — `ubuntu-latest` 资产校验 + `macos-26-intel` 核心测试/Release 编译/IPA 校验/自动发版
 - `scripts/run_core_tests.swift` — macOS 原生核心引擎与 JSC 沙箱端到端测试 runner
-- `Mune/Core/` — 解密、ZIP、网络、Cookie、JSC 沙箱、插件/洛雪运行时、更新检查、AVPlayer 播放/缓存/进度计算/歌词/换源、推荐、统计、WebDAV
-- `Mune/UI/` — 6 套主题、响应式双胶囊/左侧栏/窄屏主壳、全站统一组件与完整业务页面
-- `MuneTests/` — Xcode XCTest 套件（供本地 Xcode 使用）
+- `Mune/Core/Net/` — `CookieJar`、`ImageURLNormalizer`、`MuneImageCache`、`NativeNetProvider`
+- `Mune/Core/Player/` — `PlayerController`、`SourceSwitcher`、`AudioStreamValidator`、`NeteaseCDNHost`、`AudioCacheManager`、`PlaybackSliderMath`、`LyricParser`、`LyricClock`
+- `Mune/UI/` — 6 套主题、响应式主壳、`MuneArtwork`、`FluidAmbientBackground`、全屏播放页与鸿蒙对齐版换源弹窗
