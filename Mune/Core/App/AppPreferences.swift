@@ -100,12 +100,12 @@ final class AppPreferences: @unchecked Sendable {
 
     var savedHomePartition: String {
         get { defaults.string(forKey: "mune_saved_home_partition") ?? "all" }
-        set { defaults.set(newValue, key: "mune_saved_home_partition") }
+        set { defaults.set(newValue, forKey: "mune_saved_home_partition") }
     }
 
     var autoCheckPluginUpdates: Bool {
         get { defaults.object(forKey: "mune_auto_check_plugin_updates") as? Bool ?? true }
-        set { defaults.set(newValue, key: "mune_auto_check_plugin_updates") }
+        set { defaults.set(newValue, forKey: "mune_auto_check_plugin_updates") }
     }
 
     var searchHistory: [String] {
