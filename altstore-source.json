@@ -22,6 +22,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "0.4.2",
+          "buildVersion": "402",
+          "date": "2026-12-26",
+          "localizedDescription": "修复扫码与网页登录（CIQRCodeGenerator 渲染 qr.url、qrChannels 切换、confirmed/scanned 标准状态、嵌套 options.finish 协议、右上角「完成登录」确认按钮、500ms Cookie 轮询）；插件源目录支持一键安装全部、多任务独立转圈与已安装/可更新标注；切歌进度条瞬时归零；升级真·下一首预加载（封面+音频本体后台预缓存，配开关）与统一 QualityRace 全源并发竞速+健康度熔断引擎。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.4.2/Mune-unsigned.ipa",
+          "size": 2372110,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.4.1",
           "buildVersion": "401",
           "date": "2026-12-26",
