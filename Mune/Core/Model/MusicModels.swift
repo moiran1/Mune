@@ -982,6 +982,30 @@ struct WebSessionRequest: Identifiable {
     let cookieDomains: [String]
     let finishCookies: [String]
     let finishUrlPrefixes: [String]
+    let finishButton: String?
+    let initialCookies: [[String: String]]
     let userAgent: String?
     let onDone: (_ cookies: [(name: String, value: String, domain: String)], _ finalUrl: String, _ cancelled: Bool) -> Void
+
+    init(
+        title: String,
+        url: String,
+        cookieDomains: [String] = [],
+        finishCookies: [String] = [],
+        finishUrlPrefixes: [String] = [],
+        finishButton: String? = nil,
+        initialCookies: [[String: String]] = [],
+        userAgent: String? = nil,
+        onDone: @escaping (_ cookies: [(name: String, value: String, domain: String)], _ finalUrl: String, _ cancelled: Bool) -> Void
+    ) {
+        self.title = title
+        self.url = url
+        self.cookieDomains = cookieDomains
+        self.finishCookies = finishCookies
+        self.finishUrlPrefixes = finishUrlPrefixes
+        self.finishButton = finishButton
+        self.initialCookies = initialCookies
+        self.userAgent = userAgent
+        self.onDone = onDone
+    }
 }

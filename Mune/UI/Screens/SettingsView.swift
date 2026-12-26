@@ -35,7 +35,9 @@ struct SettingsView: View {
     @State private var fetchedIndex: [PluginSourceIndexItem] = []
     @State private var fetchedSourceUrl = ""
     @State private var fetchingIndex = false
-    @State private var installingUrl = ""
+    @State private var installingUrls: Set<String> = []
+    @State private var batchInstalling = false
+    @State private var batchStatusText = ""
     @State private var lastPluginError = ""
     @State private var showPasteScript = false
     @State private var pasteScriptText = ""
@@ -696,14 +698,56 @@ struct SettingsView: View {
                     }
                 }
             } else if !fetchedIndex.isEmpty {
+                let pendingItems = fetchedIndex.filter { item in
+                    guard let inst = findInstalledPlugin(for: item, pm: pm) else { return true }
+                    return PluginUpdateChecker.isNewerVersion(current: inst.manifest.version, candidate: item.version)
+                }
                 Section("目录可选安装（共 \(fetchedIndex.count) 项）") {
+                    if !pendingItems.isEmpty {
+                        Button {
+                            installAllFromIndex(pendingItems, pm: pm)
+                        } label: {
+                            HStack(spacing: 8) {
+                                if batchInstalling {
+                                    ProgressView().controlSize(.small)
+                                    Text(batchStatusText.isEmpty ? "正在批量安装…" : batchStatusText)
+                                        .font(.subheadline.bold())
+                                } else {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("一键安装全部（\(pendingItems.count) 项）")
+                                        .font(.subheadline.bold())
+                                }
+                            }
+                            .foregroundStyle(palette.accent)
+                        }
+                        .disabled(batchInstalling)
+                    }
+
                     ForEach(fetchedIndex) { item in
-                        let installed = pm.installedPlugins.first { $0.manifest.id == item.id }
+                        let installed = findInstalledPlugin(for: item, pm: pm)
                         let hasUpdate = installed != nil && PluginUpdateChecker.isNewerVersion(current: installed!.manifest.version, candidate: item.version)
+                        let isInstalling = installingUrls.contains(item.url)
                         HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("\(item.name)\(item.version.isEmpty ? "" : " v\(item.version)")")
-                                    .font(.subheadline.weight(.semibold))
+                                HStack(spacing: 6) {
+                                    Text("\(item.name)\(item.version.isEmpty ? "" : " v\(item.version)")")
+                                        .font(.subheadline.weight(.semibold))
+                                    if let inst = installed, !hasUpdate {
+                                        Text("已安装 v\(inst.manifest.version)")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(Color.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(Color.green.opacity(0.15)))
+                                    } else if let inst = installed, hasUpdate {
+                                        Text("可更新 v\(inst.manifest.version) → v\(item.version)")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(Color.orange)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                    }
+                                }
                                 if !item.description.isEmpty {
                                     Text(item.description)
                                         .font(.caption2)
@@ -712,31 +756,19 @@ struct SettingsView: View {
                                 }
                             }
                             Spacer()
-                            if installingUrl == item.url {
+                            if isInstalling {
                                 ProgressView().scaleEffect(0.8)
-                            } else if let inst = installed, !hasUpdate {
-                                Text("已装 v\(inst.manifest.version)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                            } else if installed != nil && !hasUpdate {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.green)
+                                    .font(.system(size: 18))
                             } else {
                                 Button(hasUpdate ? "更新" : "安装") {
-                                    installingUrl = item.url
-                                    Task {
-                                        do {
-                                            let rec = try await pm.installPluginFromUrl(item.url, sourceUrl: fetchedSourceUrl, accounts: app.accounts)
-                                            await MainActor.run { lastPluginError = "" }
-                                            app.showToast("已安装 \(rec.manifest.name) v\(rec.manifest.version)")
-                                        } catch {
-                                            let msg = "安装「\(item.name)」失败：\(error.localizedDescription)"
-                                            await MainActor.run { lastPluginError = msg }
-                                            app.showToast(msg)
-                                        }
-                                        await MainActor.run { installingUrl = "" }
-                                    }
+                                    installSingleFromIndex(item, pm: pm)
                                 }
                                 .font(.caption.bold())
                                 .buttonStyle(.borderedProminent)
-                                .tint(hasUpdate ? .orange : palette.accent)
+                                .tint(hasUpdate ? Color.orange : palette.accent)
                             }
                         }
                     }
@@ -881,6 +913,10 @@ struct SettingsView: View {
                     get: { app.streamCacheEnabled },
                     set: { app.updateStreamCache($0) }
                 ))
+                Toggle("预加载下一首音频（切歌秒开）", isOn: Binding(
+                    get: { app.preloadNextAudio },
+                    set: { app.updatePreloadNextAudio($0) }
+                ))
                 Picker("缓存容量上限", selection: Binding(
                     get: { app.cacheLimitMb },
                     set: { app.updateCacheLimit($0) }
@@ -981,6 +1017,94 @@ struct SettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private func findInstalledPlugin(for item: PluginSourceIndexItem, pm: PluginManager) -> InstalledPluginRecord? {
+        if let hit = pm.installedPlugins.first(where: { $0.manifest.id == item.id }) {
+            return hit
+        }
+        if let hit = pm.installedPlugins.first(where: { !$0.sourceUrl.isEmpty && $0.sourceUrl == item.url }) {
+            return hit
+        }
+        let targetName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !targetName.isEmpty {
+            return pm.installedPlugins.first(where: { $0.manifest.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetName })
+        }
+        return nil
+    }
+
+    private func installSingleFromIndex(_ item: PluginSourceIndexItem, pm: PluginManager) {
+        guard !installingUrls.contains(item.url) else { return }
+        installingUrls.insert(item.url)
+        Task {
+            do {
+                let rec = try await pm.installPluginFromUrl(item.url, sourceUrl: fetchedSourceUrl, accounts: app.accounts)
+                await MainActor.run { lastPluginError = "" }
+                app.showToast("已安装 \(rec.manifest.name) v\(rec.manifest.version)")
+            } catch {
+                let msg = "安装「\(item.name)」失败：\(error.localizedDescription)"
+                await MainActor.run { lastPluginError = msg }
+                app.showToast(msg)
+            }
+            await MainActor.run { _ = installingUrls.remove(item.url) }
+        }
+    }
+
+    private func installAllFromIndex(_ items: [PluginSourceIndexItem], pm: PluginManager) {
+        guard !batchInstalling, !items.isEmpty else { return }
+        batchInstalling = true
+        lastPluginError = ""
+        let total = items.count
+        batchStatusText = "正在安装 0 / \(total)…"
+        let srcUrl = fetchedSourceUrl
+
+        Task {
+            var succeeded = 0
+            var failedMsgs: [String] = []
+            var completed = 0
+            var idx = 0
+
+            while idx < items.count {
+                let end = min(items.count, idx + 2)
+                let slice = Array(items[idx..<end])
+                idx = end
+
+                await withTaskGroup(of: (String, String?).self) { group in
+                    for item in slice {
+                        await MainActor.run { _ = installingUrls.insert(item.url) }
+                        group.addTask {
+                            do {
+                                _ = try await pm.installPluginFromUrl(item.url, sourceUrl: srcUrl, accounts: app.accounts)
+                                return (item.url, nil)
+                            } catch {
+                                return (item.url, "「\(item.name)」：\(error.localizedDescription)")
+                            }
+                        }
+                    }
+                    for await (url, errMsg) in group {
+                        completed += 1
+                        if let errMsg = errMsg {
+                            failedMsgs.append(errMsg)
+                        } else {
+                            succeeded += 1
+                        }
+                        await MainActor.run {
+                            _ = installingUrls.remove(url)
+                            batchStatusText = "正在安装 \(completed) / \(total)…"
+                        }
+                    }
+                }
+            }
+
+            await MainActor.run {
+                batchInstalling = false
+                batchStatusText = ""
+                if !failedMsgs.isEmpty {
+                    lastPluginError = "批量安装部分失败：\n" + failedMsgs.joined(separator: "\n")
+                }
+                app.showToast("安装完成：成功 \(succeeded) 个，失败 \(failedMsgs.count) 个")
+            }
+        }
+    }
 
     private func syncPriorityDraft() {
         var ids = app.priorityOrder

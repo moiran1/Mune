@@ -444,6 +444,45 @@ struct CoreTestRunner {
         let aliasItems = PluginManifestValidator.parsePluginIndex(aliasIndexJson, baseUrl: "https://example.com/dir/index.json")
         check(aliasItems.count == 1 && aliasItems[0].url == "https://example.com/dir/p1.codaplugin", "插件索引兼容 data.plugins + download_url + 相对路径")
 
+        // 11. v0.4.2 新增能力测试：SourceHealthTracker 熔断/排序/失败记忆、WebSession finish 协议、QR 状态兼容、预加载偏好
+        let tracker = SourceHealthTracker()
+        tracker.recordFailure(sourceKey: "lx:bad", nowMs: 1_000)
+        check(!tracker.isInCooldown(sourceKey: "lx:bad", nowMs: 1_500), "SourceHealthTracker 单次失败不熔断")
+        tracker.recordFailure(sourceKey: "lx:bad", nowMs: 2_000)
+        check(tracker.isInCooldown(sourceKey: "lx:bad", nowMs: 3_000), "SourceHealthTracker 连续两次失败触发 3 分钟熔断")
+        check(!tracker.isInCooldown(sourceKey: "lx:bad", nowMs: 2_000 + SourceHealthTracker.cooldownDurationMs + 1), "SourceHealthTracker 冷却到期自动恢复")
+        tracker.recordSuccess(sourceKey: "lx:fast", latencyMs: 180, nowMs: 3_000)
+        tracker.recordSuccess(sourceKey: "lx:slow", latencyMs: 1_800, nowMs: 3_000)
+        let rankedKeys = tracker.rankSources(["lx:bad", "lx:slow", "lx:fast"], nowMs: 3_500)
+        check(rankedKeys == ["lx:fast", "lx:slow", "lx:bad"], "SourceHealthTracker 按健康度与低延迟排序且冷却置尾")
+        tracker.recordSuccess(sourceKey: "lx:bad", latencyMs: 200, nowMs: 4_000)
+        check(!tracker.isInCooldown(sourceKey: "lx:bad", nowMs: 4_100), "SourceHealthTracker 成功一次立即解除冷却")
+        tracker.recordTrackFailure(songKey: "wy:99", sourceKey: "official:qq", nowMs: 10_000)
+        check(tracker.hasRecentTrackFailure(songKey: "wy:99", sourceKey: "official:qq", nowMs: 20_000), "SourceHealthTracker 单曲失败记忆生效")
+        check(!tracker.hasRecentTrackFailure(songKey: "wy:99", sourceKey: "official:qq", nowMs: 10_000 + SourceHealthTracker.trackFailureTtlMs + 1), "SourceHealthTracker 单曲失败记忆过期清理")
+
+        let parsedWs = PluginRuntime.parseWebSessionOptions([
+            "url": "https://music.163.com/login",
+            "title": "网易云登录",
+            "finish": [
+                "cookie": ["MUSIC_U", "MUSIC_A"],
+                "urlPrefix": "https://music.163.com/done",
+                "button": "我已完成登录"
+            ],
+            "cookies": [["name": "os", "value": "ios", "domain": ".163.com"]]
+        ], defaultTitle: "默认")
+        check(parsedWs.finishCookies == ["MUSIC_U", "MUSIC_A"], "WebSession 解析嵌套 finish.cookie")
+        check(parsedWs.finishUrlPrefixes == ["https://music.163.com/done"], "WebSession 解析嵌套 finish.urlPrefix")
+        check(parsedWs.finishButton == "我已完成登录", "WebSession 解析嵌套 finish.button")
+        check(parsedWs.initialCookies.count == 1 && parsedWs.initialCookies[0]["name"] == "os", "WebSession 解析初始 cookies")
+        check(ScriptPlatform.isQrConfirmedStatus("confirmed") && ScriptPlatform.isQrConfirmedStatus("authorized") && ScriptPlatform.isQrConfirmedStatus("success") && !ScriptPlatform.isQrConfirmedStatus("scanned"), "QR 登录 confirmed/authorized/success 状态兼容")
+
+        let preloadSuite = UserDefaults(suiteName: "com.moiran.mune.cli.v042.\(UUID().uuidString)")!
+        let prefV42 = AppPreferences(defaults: preloadSuite)
+        check(prefV42.preloadNextAudio == true, "preloadNextAudio 默认开启")
+        prefV42.preloadNextAudio = false
+        check(prefV42.preloadNextAudio == false, "preloadNextAudio 持久化关闭")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

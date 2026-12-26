@@ -298,6 +298,9 @@ struct NowPlayingSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .preferredColorScheme(.dark)
+        .onChange(of: song?.stableKey) { _, _ in
+            draggingProgress = nil
+        }
         .sheet(isPresented: $showQueueDrawer) {
             QueueDrawerSheet(app: app)
         }

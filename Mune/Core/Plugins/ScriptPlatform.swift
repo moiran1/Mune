@@ -108,6 +108,7 @@ final class ScriptPlatform: @unchecked Sendable {
     }
     func canLogin() -> Bool {
         hasMember("auth@1", "createQr") ||
+            hasMember("auth@1", "smsLogin") ||
             hasMember("auth@1", "sendSmsCode") ||
             hasMember("auth@1", "sendSms") ||
             hasMember("auth@1", "sendCaptcha") ||
@@ -117,23 +118,41 @@ final class ScriptPlatform: @unchecked Sendable {
 
     func canSmsLogin() -> Bool {
         (hasMember("auth@1", "sendSmsCode") || hasMember("auth@1", "sendSms") || hasMember("auth@1", "sendCaptcha")) &&
-            (hasMember("auth@1", "loginBySms") || hasMember("auth@1", "loginWithPhone") || hasMember("auth@1", "verifySmsCode"))
+            (hasMember("auth@1", "smsLogin") || hasMember("auth@1", "loginBySms") || hasMember("auth@1", "loginWithPhone") || hasMember("auth@1", "verifySmsCode"))
     }
 
-    func sendSmsCode(phone: String) async throws {
-        let member: String
-        if hasMember("auth@1", "sendSmsCode") { member = "sendSmsCode" }
-        else if hasMember("auth@1", "sendSms") { member = "sendSms" }
-        else { member = "sendCaptcha" }
-        _ = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone], timeoutSec: 15)
+    func sendSmsCode(phone: String, countryCode: String = "86") async throws {
+        if hasMember("auth@1", "sendSmsCode") {
+            _ = try await runtime.invokeMember(
+                sourceId: sourceId,
+                capability: "auth@1",
+                member: "sendSmsCode",
+                args: [["phone": phone, "countryCode": countryCode]],
+                timeoutSec: 600
+            )
+            return
+        }
+        let member = hasMember("auth@1", "sendSms") ? "sendSms" : "sendCaptcha"
+        _ = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone], timeoutSec: 600)
     }
 
-    func loginBySms(phone: String, code: String) async throws -> AuthSessionResult {
-        let member: String
-        if hasMember("auth@1", "loginBySms") { member = "loginBySms" }
-        else if hasMember("auth@1", "loginWithPhone") { member = "loginWithPhone" }
-        else { member = "verifySmsCode" }
-        let raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone, code], timeoutSec: 20)
+    func loginBySms(phone: String, code: String, countryCode: String = "86") async throws -> AuthSessionResult {
+        let raw: String
+        if hasMember("auth@1", "smsLogin") {
+            raw = try await runtime.invokeMember(
+                sourceId: sourceId,
+                capability: "auth@1",
+                member: "smsLogin",
+                args: [["phone": phone, "countryCode": countryCode, "code": code]],
+                timeoutSec: 600
+            )
+        } else {
+            let member: String
+            if hasMember("auth@1", "loginBySms") { member = "loginBySms" }
+            else if hasMember("auth@1", "loginWithPhone") { member = "loginWithPhone" }
+            else { member = "verifySmsCode" }
+            raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone, code], timeoutSec: 600)
+        }
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw HostCryptoError.invalidInput("短信登录返回无效响应")
@@ -535,38 +554,81 @@ final class ScriptPlatform: @unchecked Sendable {
 
     func createQr(channel: String? = nil) async throws -> QrCreateResult {
         let args: [Any] = (channel?.isEmpty == false) ? [channel!] : []
-        guard let obj = await callObj("auth@1", "createQr", args) else {
-            throw HostCryptoError.cryptoFailure("未返回二维码数据")
+        let raw = try await runtime.invokeMember(
+            sourceId: sourceId,
+            capability: "auth@1",
+            member: "createQr",
+            args: args,
+            timeoutSec: 20
+        )
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null",
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw HostCryptoError.cryptoFailure("插件未返回有效的二维码数据")
+        }
+        let key = stringVal(obj["key"])
+        let url = nonEmpty(stringVal(obj["url"]), stringVal(obj["qrUrl"]))
+        let imageBase64 = nonEmpty(stringVal(obj["imageBase64"]), stringVal(obj["qrImage"]))
+        guard !url.isEmpty || !imageBase64.isEmpty else {
+            throw HostCryptoError.cryptoFailure(nonEmpty(stringVal(obj["message"]), "二维码内容为空"))
         }
         return QrCreateResult(
-            key: obj["key"] as? String ?? "",
-            url: obj["url"] as? String ?? "",
-            imageBase64: obj["imageBase64"] as? String ?? "",
-            prompt: obj["prompt"] as? String ?? ""
+            key: key,
+            url: url,
+            imageBase64: imageBase64,
+            prompt: stringVal(obj["prompt"])
         )
     }
 
+    func cancelQr(key: String) async {
+        guard !key.isEmpty, hasMember("auth@1", "cancelQr") else { return }
+        _ = try? await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: "cancelQr", args: [key], timeoutSec: 8)
+    }
+
+    func logout() async {
+        guard hasMember("auth@1", "logout") else { return }
+        _ = try? await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: "logout", args: [], timeoutSec: 8)
+    }
+
     func checkLogin(key: String) async -> QrCheckResult {
-        guard let obj = await callObj("auth@1", "checkLogin", [key]) else {
-            return QrCheckResult(status: "error", credentials: nil, nickname: nil, message: "空响应")
+        do {
+            let raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: "checkLogin", args: [key], timeoutSec: 12)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "null",
+                  let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return QrCheckResult(status: "error", credentials: nil, nickname: nil, message: "空响应")
+            }
+            return QrCheckResult(
+                status: stringVal(obj["status"]).isEmpty ? "error" : stringVal(obj["status"]),
+                credentials: toStringMap(obj["credentials"]),
+                nickname: optString(obj["nickname"]),
+                message: optString(obj["message"])
+            )
+        } catch {
+            return QrCheckResult(status: "error", credentials: nil, nickname: nil, message: error.localizedDescription)
         }
-        return QrCheckResult(
-            status: obj["status"] as? String ?? "error",
-            credentials: toStringMap(obj["credentials"]),
-            nickname: (obj["nickname"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            message: (obj["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        )
+    }
+
+    static func isQrConfirmedStatus(_ status: String) -> Bool {
+        let norm = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return norm == "confirmed" || norm == "authorized" || norm == "success"
     }
 
     func webLogin() async throws -> AuthSessionResult {
         let member = hasMember("auth@1", "webLogin") ? "webLogin" : "login"
-        let raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [], timeoutSec: 120)
+        let raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [], timeoutSec: 600)
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw HostCryptoError.cryptoFailure("网页登录已取消")
         }
+        let creds = toStringMap(obj["credentials"]) ?? toStringMap(obj) ?? [:]
+        guard !creds.isEmpty else {
+            throw HostCryptoError.cryptoFailure(optString(obj["message"]) ?? "网页登录未获取到有效凭证")
+        }
         return AuthSessionResult(
-            credentials: toStringMap(obj["credentials"]) ?? [:],
+            credentials: creds,
             nickname: (obj["nickname"] as? String) ?? (obj["name"] as? String)
         )
     }

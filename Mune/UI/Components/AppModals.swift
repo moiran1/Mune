@@ -1,5 +1,7 @@
 import SwiftUI
 import WebKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 
 /// 居中弹窗通用容器，统一 modalBg / modalScrim 令牌。
 struct MuneCenteredModal<Content: View>: View {
@@ -1101,7 +1103,7 @@ struct SourceSwitcherModal: View {
     }
 }
 
-/// 平台扫码 / 网页登录弹窗
+/// 平台扫码 / 短信 / 网页登录弹窗（完整支持 qr.url 渲染、qrChannels 切换、标准 confirmed 状态与容错轮询）
 struct LoginModal: View {
     let provider: String
     let app: AppRuntime
@@ -1110,29 +1112,61 @@ struct LoginModal: View {
     @State private var statusText = "请选择登录方式"
     @State private var qrImage: UIImage? = nil
     @State private var qrKey: String? = nil
+    @State private var selectedChannelId: String = ""
     @State private var pollTask: Task<Void, Never>? = nil
     @State private var showSmsMode = false
     @State private var phoneInput = ""
     @State private var smsCodeInput = ""
     @State private var smsCooldown = 0
     @State private var smsBusy = false
+    @State private var qrLoading = false
     @Environment(\.munePalette) private var palette
+
+    private static let ciContext = CIContext()
 
     var body: some View {
         let plat = app.pluginManager.platform(for: provider)
+        let channels = plat?.getQrChannels() ?? []
         MuneCenteredModal(title: "登录 \(PlatformBrandHelper.displayName(for: provider))", onDismiss: {
-            pollTask?.cancel()
+            cleanupQr(plat)
             onDismiss()
         }) {
             VStack(spacing: 14) {
-                if let img = qrImage {
-                    Image(uiImage: img)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 190, height: 190)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                if !showSmsMode && !channels.isEmpty {
+                    Picker("扫码渠道", selection: $selectedChannelId) {
+                        ForEach(channels) { ch in
+                            Text(ch.name).tag(ch.id)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: selectedChannelId) { _, newId in
+                        if let plat = plat, plat.hasMember("auth@1", "createQr"), !newId.isEmpty {
+                            startQr(plat, channelId: newId)
+                        }
+                    }
+                }
+
+                if !showSmsMode {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.white)
+                            .frame(width: 204, height: 204)
+                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                        if let img = qrImage {
+                            Image(uiImage: img)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 184, height: 184)
+                        } else if qrLoading {
+                            ProgressView()
+                                .tint(.gray)
+                        } else {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 56))
+                                .foregroundStyle(Color.gray.opacity(0.45))
+                        }
+                    }
                 }
 
                 Text(statusText)
@@ -1166,16 +1200,17 @@ struct LoginModal: View {
 
                 HStack(spacing: 10) {
                     if plat?.hasMember("auth@1", "createQr") == true {
-                        Button("扫码登录") {
+                        Button(qrImage == nil ? "获取二维码" : "刷新二维码") {
                             showSmsMode = false
-                            startQr(plat!)
+                            let chId = selectedChannelId.isEmpty ? channels.first?.id : selectedChannelId
+                            startQr(plat!, channelId: chId)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
                     }
                     if plat?.canSmsLogin() == true {
                         Button("短信登录") {
-                            pollTask?.cancel()
+                            cleanupQr(plat)
                             qrImage = nil
                             showSmsMode = true
                             statusText = "请输入手机号获取验证码"
@@ -1184,6 +1219,7 @@ struct LoginModal: View {
                     }
                     if plat?.hasMember("auth@1", "webLogin") == true || plat?.hasMember("auth@1", "login") == true {
                         Button("网页登录") {
+                            cleanupQr(plat)
                             showSmsMode = false
                             startWeb(plat!)
                         }
@@ -1192,7 +1228,62 @@ struct LoginModal: View {
                 }
             }
             .padding(24)
+            .onAppear {
+                guard let plat = plat else {
+                    statusText = "该平台插件未启用或不支持登录"
+                    return
+                }
+                if selectedChannelId.isEmpty, let first = channels.first {
+                    selectedChannelId = first.id
+                }
+                if plat.hasMember("auth@1", "createQr") {
+                    startQr(plat, channelId: channels.first?.id)
+                } else if plat.canSmsLogin() {
+                    showSmsMode = true
+                    statusText = "请输入手机号获取验证码"
+                } else if plat.hasMember("auth@1", "webLogin") || plat.hasMember("auth@1", "login") {
+                    statusText = "点击「网页登录」前往平台页面登录"
+                }
+            }
+            .onDisappear {
+                cleanupQr(plat)
+            }
         }
+    }
+
+    private func cleanupQr(_ plat: ScriptPlatform?) {
+        pollTask?.cancel()
+        pollTask = nil
+        if let key = qrKey, !key.isEmpty, let plat = plat {
+            qrKey = nil
+            Task { await plat.cancelQr(key: key) }
+        }
+    }
+
+    private static func renderQrImage(from qr: QrCreateResult) -> UIImage? {
+        if !qr.imageBase64.isEmpty {
+            var rawB64 = qr.imageBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = rawB64.range(of: "base64,") {
+                rawB64 = String(rawB64[range.upperBound...])
+            }
+            rawB64 = rawB64
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: " ", with: "")
+            if let data = Data(base64Encoded: rawB64, options: .ignoreUnknownCharacters),
+               let img = UIImage(data: data) {
+                return img
+            }
+        }
+        let content = qr.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty, let msgData = content.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = msgData
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 
     private func sendSms(_ plat: ScriptPlatform) {
@@ -1256,28 +1347,40 @@ struct LoginModal: View {
         }
     }
 
-    private func startQr(_ plat: ScriptPlatform) {
-        pollTask?.cancel()
+    private func startQr(_ plat: ScriptPlatform, channelId: String? = nil) {
+        cleanupQr(plat)
+        qrImage = nil
+        qrLoading = true
         statusText = "正在获取二维码…"
         Task {
             do {
-                let qr = try await plat.createQr()
-                if let data = Data(base64Encoded: qr.imageBase64.replacingOccurrences(of: "data:image/png;base64,", with: "")),
-                   let img = UIImage(data: data) {
+                let qr = try await plat.createQr(channel: channelId)
+                guard let img = Self.renderQrImage(from: qr) else {
                     await MainActor.run {
-                        self.qrImage = img
-                        self.qrKey = qr.key
-                        self.statusText = qr.prompt.isEmpty ? "请使用对应 App 扫码确认" : qr.prompt
+                        self.qrLoading = false
+                        self.statusText = "二维码生成失败（插件未提供有效 url 或 imageBase64）"
                     }
+                    return
                 }
+                await MainActor.run {
+                    self.qrLoading = false
+                    self.qrImage = img
+                    self.qrKey = qr.key
+                    self.statusText = qr.prompt.isEmpty ? "请使用对应 App 扫码确认" : qr.prompt
+                }
+                guard !qr.key.isEmpty else { return }
                 pollTask = Task {
+                    var consecutiveErrors = 0
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        if Task.isCancelled { return }
                         let res = await plat.checkLogin(key: qr.key)
-                        if res.status == "authorized" || res.status == "success", let creds = res.credentials {
+                        let st = res.status.lowercased()
+                        if ScriptPlatform.isQrConfirmedStatus(st), let creds = res.credentials, !creds.isEmpty {
                             let prof = await plat.getProfile(credentials: creds)
                             let json = PluginRuntime.toJsonString(creds)
                             await MainActor.run {
+                                self.qrKey = nil
                                 app.saveAccount(AccountRecord(
                                     provider: provider,
                                     nickname: prof?.nickname ?? res.nickname ?? PlatformBrandHelper.displayName(for: provider),
@@ -1290,14 +1393,28 @@ struct LoginModal: View {
                                 onDismiss()
                             }
                             return
-                        } else if res.status == "expired" || res.status == "error" {
-                            await MainActor.run { self.statusText = res.message ?? "二维码已过期，请重试" }
+                        } else if st == "scanned" {
+                            consecutiveErrors = 0
+                            await MainActor.run { self.statusText = res.message ?? "已扫码，请在手机上点击确认" }
+                        } else if st == "waiting" {
+                            consecutiveErrors = 0
+                        } else if st == "expired" {
+                            await MainActor.run { self.statusText = res.message ?? "二维码已过期，请点击刷新二维码" }
                             return
+                        } else {
+                            consecutiveErrors += 1
+                            if consecutiveErrors >= 15 {
+                                await MainActor.run { self.statusText = res.message ?? "轮询失败次数过多，请刷新重试" }
+                                return
+                            }
                         }
                     }
                 }
             } catch {
-                await MainActor.run { self.statusText = "获取二维码失败：\(error.localizedDescription)" }
+                await MainActor.run {
+                    self.qrLoading = false
+                    self.statusText = "获取二维码失败：\(error.localizedDescription)"
+                }
             }
         }
     }
@@ -1328,88 +1445,208 @@ struct LoginModal: View {
     }
 }
 
-/// 内嵌 WKWebView 网页登录 Sheet（自动抓取并回传 Cookie）
+/// 内嵌 WKWebView 网页登录控制器（对齐原版 Coda PluginWebSession：手动确认按钮 + Cookie 轮询 + urlPrefix 拦截 + 同窗打开新链接）
+@MainActor
+private final class WebLoginSessionController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    let request: WebSessionRequest
+    let webView: WKWebView
+    @Published var isLoading = true
+    @Published var currentHost = ""
+
+    private var finished = false
+    private var cookieWatchTask: Task<Void, Never>?
+    private let onComplete: ([(name: String, value: String, domain: String)], String, Bool) -> Void
+
+    init(request: WebSessionRequest, onComplete: @escaping ([(name: String, value: String, domain: String)], String, Bool) -> Void) {
+        self.request = request
+        self.onComplete = onComplete
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        self.webView = WKWebView(frame: .zero, configuration: cfg)
+        super.init()
+        if let ua = request.userAgent, !ua.isEmpty {
+            webView.customUserAgent = ua
+        }
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+    }
+
+    func start() {
+        Task { @MainActor in
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            let defaultDomain = URL(string: request.url)?.host ?? ""
+            for raw in request.initialCookies {
+                guard let name = raw["name"], let value = raw["value"] else { continue }
+                let props: [HTTPCookiePropertyKey: Any] = [
+                    .name: name,
+                    .value: value,
+                    .path: raw["path"] ?? "/",
+                    .domain: raw["domain"] ?? defaultDomain
+                ]
+                if let cookie = HTTPCookie(properties: props) {
+                    await store.setCookie(cookie)
+                }
+            }
+            if let url = URL(string: request.url) {
+                webView.load(URLRequest(url: url))
+            }
+            startCookiePolling()
+        }
+    }
+
+    func completeNow(at address: String? = nil) {
+        guard !finished else { return }
+        finished = true
+        cookieWatchTask?.cancel()
+        cookieWatchTask = nil
+        webView.stopLoading()
+        let finalUrl = address ?? webView.url?.absoluteString ?? request.url
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] all in
+            guard let self = self else { return }
+            let matched: [HTTPCookie]
+            if self.request.cookieDomains.isEmpty {
+                matched = all
+            } else {
+                let filtered = all.filter { c in
+                    let cd = CookieJar.normalizeDomain(c.domain)
+                    return self.request.cookieDomains.contains {
+                        CookieJar.domainMatches(host: cd, cookieDomain: CookieJar.normalizeDomain($0))
+                    }
+                }
+                matched = filtered.isEmpty ? all : filtered
+            }
+            let tuples = matched.map { (name: $0.name, value: $0.value, domain: $0.domain) }
+            Task { @MainActor in
+                self.onComplete(tuples, finalUrl, false)
+            }
+        }
+    }
+
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        cookieWatchTask?.cancel()
+        cookieWatchTask = nil
+        webView.stopLoading()
+        onComplete([], request.url, true)
+    }
+
+    private func startCookiePolling() {
+        guard !request.finishCookies.isEmpty else { return }
+        cookieWatchTask?.cancel()
+        cookieWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self = self, !self.finished, !Task.isCancelled else { return }
+                let all = await self.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                let hit = all.contains { cookie in
+                    !cookie.value.isEmpty && self.request.finishCookies.contains(cookie.name)
+                }
+                if hit {
+                    // 等待伴随 Cookie 一起写入完成
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard !self.finished, !Task.isCancelled else { return }
+                    self.completeNow()
+                    return
+                }
+            }
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
+        let address = navigationAction.request.url?.absoluteString ?? ""
+        let matchedPrefix = await MainActor.run {
+            self.request.finishUrlPrefixes.contains { !$0.isEmpty && (address.hasPrefix($0) || address.contains($0)) }
+        }
+        if matchedPrefix {
+            await MainActor.run { self.completeNow(at: address) }
+            return .cancel
+        }
+        return .allow
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Task { @MainActor in
+            self.currentHost = webView.url?.host ?? ""
+            self.isLoading = true
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in
+            self.currentHost = webView.url?.host ?? ""
+            self.isLoading = false
+        }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+}
+
+/// 内嵌 WKWebView 网页登录 Sheet（含右上角「完成登录」确认按钮 + 自动抓取回传 Cookie）
 struct WebLoginSheet: View {
     let request: WebSessionRequest
     let onDismiss: () -> Void
 
-    @State private var finished = false
+    @StateObject private var controller: WebLoginSessionController
+
+    init(request: WebSessionRequest, onDismiss: @escaping () -> Void) {
+        self.request = request
+        self.onDismiss = onDismiss
+        _controller = StateObject(wrappedValue: WebLoginSessionController(request: request) { cookies, finalUrl, cancelled in
+            request.onDone(cookies, finalUrl, cancelled)
+            onDismiss()
+        })
+    }
 
     var body: some View {
-        NavigationStack {
-            WebLoginViewRepresentable(request: request) { cookies, finalUrl in
-                guard !finished else { return }
-                finished = true
-                request.onDone(cookies, finalUrl, false)
-                onDismiss()
+        let confirmTitle: String = {
+            if let custom = request.finishButton?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                return custom
             }
-            .navigationTitle(request.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        if !finished {
-                            finished = true
-                            request.onDone([], request.url, true)
+            return "完成登录"
+        }()
+
+        NavigationStack {
+            WebLoginViewRepresentable(webView: controller.webView)
+                .navigationTitle(request.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            controller.cancel()
                         }
-                        onDismiss()
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        HStack(spacing: 8) {
+                            if controller.isLoading {
+                                ProgressView().controlSize(.small)
+                            }
+                            Button(confirmTitle) {
+                                controller.completeNow()
+                            }
+                            .bold()
+                        }
                     }
                 }
-            }
+        }
+        .interactiveDismissDisabled()
+        .onAppear {
+            controller.start()
+        }
+        .onDisappear {
+            controller.cancel()
         }
     }
 }
 
 private struct WebLoginViewRepresentable: UIViewRepresentable {
-    let request: WebSessionRequest
-    let onMatched: (_ cookies: [(name: String, value: String, domain: String)], _ finalUrl: String) -> Void
+    let webView: WKWebView
 
-    func makeCoordinator() -> Coordinator { Coordinator(request: request, onMatched: onMatched) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
-        let wv = WKWebView(frame: .zero, configuration: cfg)
-        if let ua = request.userAgent, !ua.isEmpty { wv.customUserAgent = ua }
-        wv.navigationDelegate = context.coordinator
-        if let url = URL(string: request.url) {
-            wv.load(URLRequest(url: url))
-        }
-        return wv
-    }
-
+    func makeUIView(context: Context) -> WKWebView { webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        let request: WebSessionRequest
-        let onMatched: ([(name: String, value: String, domain: String)], String) -> Void
-        private var done = false
-
-        init(request: WebSessionRequest, onMatched: @escaping ([(name: String, value: String, domain: String)], String) -> Void) {
-            self.request = request
-            self.onMatched = onMatched
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !done else { return }
-            let urlStr = webView.url?.absoluteString ?? ""
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] all in
-                guard let self = self, !self.done else { return }
-                let filtered = all.filter { c in
-                    guard !self.request.cookieDomains.isEmpty else { return true }
-                    let cd = CookieJar.normalizeDomain(c.domain)
-                    return self.request.cookieDomains.contains { CookieJar.domainMatches(host: cd, cookieDomain: CookieJar.normalizeDomain($0)) }
-                }
-                let hitUrl = self.request.finishUrlPrefixes.contains { urlStr.hasPrefix($0) || urlStr.contains($0) }
-                let hitCookie = !self.request.finishCookies.isEmpty && self.request.finishCookies.allSatisfy { target in
-                    filtered.contains { $0.name == target && !$0.value.isEmpty }
-                }
-                if hitUrl || hitCookie {
-                    self.done = true
-                    let tuples = filtered.map { (name: $0.name, value: $0.value, domain: $0.domain) }
-                    DispatchQueue.main.async { self.onMatched(tuples, urlStr) }
-                }
-            }
-        }
-    }
 }

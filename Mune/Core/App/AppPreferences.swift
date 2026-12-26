@@ -60,6 +60,11 @@ final class AppPreferences: @unchecked Sendable {
         set { defaults.set(newValue, forKey: "mune_stream_cache_enabled") }
     }
 
+    var preloadNextAudio: Bool {
+        get { defaults.object(forKey: "mune_preload_next_audio") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "mune_preload_next_audio") }
+    }
+
     var cacheLimitMb: Int {
         get {
             let v = defaults.integer(forKey: "mune_cache_limit_mb")

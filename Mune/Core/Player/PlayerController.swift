@@ -78,6 +78,7 @@ final class PlayerController {
     private var wholeFileFallbackAttempted = false
     private var cdnFailoverAttempted = false
     private var backgroundCacheScheduled = false
+    private var nextAudioPreloadScheduled = false
     private var trackedPlayCountSent = false
     private var accumulatedListenMs: Int64 = 0
     private var lastListenTickAt = Date()
@@ -454,7 +455,18 @@ final class PlayerController {
         wholeFileFallbackAttempted = false
         cdnFailoverAttempted = false
         backgroundCacheScheduled = false
+        nextAudioPreloadScheduled = false
         currentArtwork = nil
+
+        // 切歌瞬间立即释放旧 AVPlayer 与 timeObserver，彻底阻断旧曲进度回写
+        fadeTask?.cancel()
+        cleanupPlayerObservers()
+        player?.pause()
+        player = nil
+        activeLoader?.invalidate()
+        activeLoader = nil
+        seekInFlight = false
+        queuedSeekMs = nil
 
         ui.status = .loading
         ui.errorMessage = ""
@@ -463,6 +475,7 @@ final class PlayerController {
         ui.activeIsTrial = false
         progress.positionMs = seekToMs
         progress.durationMs = song.durationMs
+        progress.bufferedFraction = 0
         progress.isBuffering = true
         syncLyricClock(isPlaying: false, isBuffering: true)
         onHistory(song)
@@ -493,6 +506,7 @@ final class PlayerController {
                     self.playLocalFile(localUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
                     self.endBgTask()
                 }
+                self.prefetchNextTrack()
                 return
             }
 
@@ -510,13 +524,15 @@ final class PlayerController {
                 return
             }
 
-            // 3. 在线解析播放链接（含 15 分钟缓存与并发回退）
+            // 3. 在线解析播放链接（统一 QualityRace 并发竞速 + 健康度熔断 + 15 分钟缓存）
+            let loggedIn = Set(self.prefs.loadAccounts().map(\.provider))
             guard let stream = await self.sourceSwitcher.resolveAudio(
                 song: song,
                 quality: self.ui.desiredQuality,
                 mode: self.ui.sourceMode,
                 pluginManager: self.pluginManager,
-                blacklistLabels: self.currentTrackBlacklist
+                blacklistLabels: self.currentTrackBlacklist,
+                loggedInProviders: loggedIn
             ) else {
                 await MainActor.run {
                     guard self.loadGeneration == gen else { return }
@@ -763,6 +779,12 @@ final class PlayerController {
                     self.scheduleBackgroundCache(song: song, stream: stream)
                 }
 
+                // 真·下一首音频本体后台静默预缓存：稳定播放满 5s 后触发
+                if self.prefs.preloadNextAudio && !self.nextAudioPreloadScheduled && posMs >= 5_000 {
+                    self.nextAudioPreloadScheduled = true
+                    self.scheduleNextTrackAudioPreload()
+                }
+
                 // 统计累计播放时长
                 let now = Date()
                 if self.ui.status == .playing && !buffering {
@@ -998,21 +1020,82 @@ final class PlayerController {
     }
 
     private func prefetchNextTrack() {
-        guard ui.queue.count > 1 else { return }
+        guard ui.queue.count > 1, ui.playMode != .single else { return }
         let nextIdx = (ui.currentIndex + 1) % ui.queue.count
         let nextSong = ui.queue[nextIdx]
+        let loggedIn = Set(prefs.loadAccounts().map(\.provider))
         Task { [weak self] in
             guard let self = self else { return }
-            _ = await self.sourceSwitcher.resolveAudio(
+            // 并行预热下一首 URL、歌词与封面图
+            async let urlTask: ResolvedAudioStream? = self.sourceSwitcher.resolveAudio(
                 song: nextSong,
                 quality: self.ui.desiredQuality,
                 mode: self.ui.sourceMode,
-                pluginManager: self.pluginManager
+                pluginManager: self.pluginManager,
+                loggedInProviders: loggedIn
             )
+            async let coverTask: Void = {
+                if let rawCover = nextSong.coverUrl, !rawCover.isEmpty {
+                    _ = await MuneImageCache.shared.image(for: rawCover, targetPixelSize: 500)
+                }
+            }()
             if self.sourceSwitcher.getCachedLyrics(songKey: nextSong.stableKey) == nil,
                let plat = self.pluginManager.platform(for: nextSong.provider),
                let lrc = await plat.getLyrics(nextSong), !lrc.lines.isEmpty {
                 self.sourceSwitcher.putCachedLyrics(songKey: nextSong.stableKey, lyrics: lrc)
+            }
+            _ = await urlTask
+            await coverTask
+        }
+    }
+
+    private func scheduleNextTrackAudioPreload() {
+        guard ui.queue.count > 1, ui.playMode != .single else { return }
+        let nextIdx = (ui.currentIndex + 1) % ui.queue.count
+        let nextSong = ui.queue[nextIdx]
+        if prefs.loadDownloads().contains(where: { $0.song.stableKey == nextSong.stableKey && FileManager.default.fileExists(atPath: $0.filePath) }) {
+            return
+        }
+        let quality = ui.desiredQuality
+        let mode = ui.sourceMode
+        let cacheKey = AudioCacheManager.shared.cacheKey(for: nextSong.stableKey, quality: quality.apiValue)
+        guard AudioCacheManager.shared.cachedFileUrl(forKey: cacheKey) == nil else { return }
+        let loggedIn = Set(prefs.loadAccounts().map(\.provider))
+        let gen = loadGeneration
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self = self else { return }
+            guard let stream = await self.sourceSwitcher.resolveAudio(
+                song: nextSong,
+                quality: quality,
+                mode: mode,
+                pluginManager: self.pluginManager,
+                loggedInProviders: loggedIn
+            ), !stream.isTrial else { return }
+            guard self.loadGeneration == gen else { return }
+            guard AudioCacheManager.shared.cachedFileUrl(forKey: cacheKey) == nil else { return }
+            guard AudioCacheManager.shared.beginPrefetch(key: cacheKey) else { return }
+            defer { AudioCacheManager.shared.endPrefetch(key: cacheKey) }
+
+            do {
+                if let scheme = ContentDecryption.schemeOfUrl(stream.url),
+                   let decKey = ContentDecryption.extractAudioKey(stream.url) {
+                    let cleanUrl = ContentDecryption.stripFragmentUrl(stream.url)
+                    let (raw, http) = try await NativeNetProvider.shared.downloadData(url: cleanUrl, headers: stream.headers, timeoutSec: 60)
+                    if let code = http?.statusCode, !(200...299).contains(code) { return }
+                    guard raw.count > 32_768 && raw.count <= 60 * 1024 * 1024 else { return }
+                    let decrypted = try ContentDecryption.decryptAudio(raw, scheme: scheme, key: decKey)
+                    _ = try AudioCacheManager.shared.saveCachedAudio(decrypted, forKey: cacheKey)
+                } else {
+                    let cleanUrl = ContentDecryption.stripFragmentUrl(stream.url)
+                    let (data, http) = try await NativeNetProvider.shared.downloadData(url: cleanUrl, headers: stream.headers, timeoutSec: 60)
+                    if let code = http?.statusCode, !(200...299).contains(code) { return }
+                    guard data.count > 32_768 && data.count <= 60 * 1024 * 1024 else { return }
+                    _ = try AudioCacheManager.shared.saveCachedAudio(data, forKey: cacheKey)
+                }
+                self.onLog("info", "[\(nextSong.title)] 已完成下一首后台预加载")
+            } catch {
+                self.onLog("warn", "[\(nextSong.title)] 下一首预加载跳过：\(error.localizedDescription)")
             }
         }
     }

@@ -1,5 +1,26 @@
 # 更新日志
 
+## [v0.4.2] - 2026-12-26
+
+修复扫码与网页登录、增强插件源一键安装体验、修复切歌进度条延迟归零，并升级为统一 `QualityRace` 全源并发竞速匹配引擎与下一首后台预加载：
+
+### 登录修复（对齐 Coda `auth@1` / `openWebSession` 规范）
+- **扫码登录**：引入 `CoreImage`（`CIQRCodeGenerator`）将插件返回的 `qr.url` 渲染为高清二维码；兼容任意 `data:image/*;base64,`（去空白换行）；支持 `qrChannels` 渠道切换、打开自动获取二维码、`confirmed`/`authorized`/`success`/`scanned` 标准状态识别、连续 15 次网络抖动容错与关闭调用 `cancelQr`；透传真实插件报错。
+- **网页登录**：`PluginRuntime` 正确解析嵌套 `options.finish.{ cookie, urlPrefix, button }` 与初始 `options.cookies`；`WebLoginSheet` 导航栏右上角新增「完成登录」（优先显示 `finish.button`）确认按钮，支持 500ms Cookie 轮询自动结束、`urlPrefix` 跳转拦截、`WKUIDelegate` 同窗打开第三方登录页与独立 `.nonPersistent()` 会话隔离；`webLogin` 超时放宽至 600s。
+- **会话同步与短信登录**：登录保存后立即触发 `restoreSession`，退出登录调用 `logout`；兼容 Coda 标准对象入参的 `sendSmsCode` / `smsLogin`。
+
+### 插件订阅源体验升级
+- **一键安装全部**：目录存在未安装或可更新插件时，顶部显示「一键安装全部（N 项）」，限并发 2 实时展示进度与结果汇总。
+- **多任务独立转圈**：`installingUrls: Set<String>` 取代单一字符串，并发点击多个插件各自独立显示加载动画互不干扰。
+- **醒目已安装标注**：综合 `manifest.id`、`sourceUrl` 与插件名匹配，以绿色 `已安装 vX` / 橙色 `可更新 vX → vY` 胶囊清晰标识。
+
+### 播放与统一最优匹配引擎
+- **切歌进度条瞬时归零**：`startTrack` 入口第一时间释放旧 `AVPlayer` 与 `timeObserver`，立即清零进度、缓冲条并重置拖拽状态。
+- **真·下一首预加载**：补齐封面预热与稳定播放 5s 后后台静默预缓存下一首音频本体（含加密流提前解密与 60MB 上限），提供「预加载下一首音频」开关（默认开启）。
+- **统一 `QualityRace` 全源并发竞速 + 健康度熔断**：新增 `SourceHealthTracker`（连续失败 2 次冷却 3 分钟、EMA 耗时排序、10 分钟单曲失败记忆）；已登录且非 VIP 原平台享 800ms 独占窗口后自动错峰并发，未登录/VIP/冷却中 0ms 全源并发；多洛雪音源并发首胜（不再被坏脚本串行卡死）；官方元数据完整源免除阻塞式 `Range` 探测。
+
+---
+
 ## [v0.4.1] - 2026-12-26
 
 修复社区插件源拉取与 `.codaplugin` 安装报「不是有效包」的问题：

@@ -20,6 +20,7 @@ final class SourceSwitcher: @unchecked Sendable {
     static let matchCacheTtlMs: Int64 = 10 * 60 * 1000
     static let maxFallbackSearchConcurrency = 3
 
+    let healthTracker = SourceHealthTracker()
     private let lock = NSLock()
     private var urlCache: [String: CachedStreamEntry] = [:]
     private var matchCache: [String: CachedMatchEntry] = [:]
@@ -97,14 +98,15 @@ final class SourceSwitcher: @unchecked Sendable {
         lock.unlock()
     }
 
-    // MARK: - Resolution Pipeline
+    // MARK: - Unified QualityRace Resolution Pipeline
 
     func resolveAudio(
         song: Song,
         quality: AudioQuality,
         mode: SourceSelectionMode,
         pluginManager: PluginManager,
-        blacklistLabels: Set<String> = []
+        blacklistLabels: Set<String> = [],
+        loggedInProviders: Set<String> = []
     ) async -> ResolvedAudioStream? {
         if blacklistLabels.isEmpty, let cached = getCachedStream(songKey: song.stableKey, quality: quality) {
             return cached
@@ -112,147 +114,126 @@ final class SourceSwitcher: @unchecked Sendable {
 
         let tryOfficial = mode == .auto || mode == .official
         let tryLx = mode == .auto || mode == .lx
-        var previewFallback: ResolvedAudioStream? = nil
+        let previewBox = PreviewFallbackBox()
 
-        // 阶段 A：原所属平台官方源（短超时 + 试听/残缺校验）
-        if tryOfficial, let plat = pluginManager.platform(for: song.provider), plat.canAudio(),
-           !isBlacklisted(plat.displayName, blacklist: blacklistLabels) {
-            if let stream = await Self.withOptionalTimeout(6.0, operation: { await plat.getAudioUrl(song, quality: quality) }) {
-                let metaCheck = AudioStreamValidator.evaluateMetadata(
-                    url: stream.url,
-                    isTrialFlag: stream.isTrial,
-                    durationMs: stream.durationMs,
-                    bitrate: stream.bitrate,
-                    sizeBytes: stream.sizeBytes,
-                    expectedDurationMs: song.durationMs
+        let ownPlatform: ScriptPlatform? = tryOfficial ? pluginManager.platform(for: song.provider).flatMap { plat in
+            plat.canAudio() && !isBlacklisted(plat.displayName, blacklist: blacklistLabels) ? plat : nil
+        } : nil
+
+        let ownSourceKey = "official:\(song.provider)"
+        let ownCanRaceStaggered: Bool = {
+            guard let plat = ownPlatform else { return false }
+            if song.vip { return false }
+            if healthTracker.isInCooldown(sourceKey: ownSourceKey) { return false }
+            if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: ownSourceKey) { return false }
+            if plat.canLogin() && !loggedInProviders.contains(song.provider) { return false }
+            return true
+        }()
+
+        // 阶段 A：若原平台已登录（或免登录）、非 VIP 且未冷却，先给 800ms 独占窗口；
+        // 超时或返回试听/失败则立刻进入全源并发竞速，绝不死等。
+        if ownCanRaceStaggered, let plat = ownPlatform {
+            let fastOwn: ResolvedAudioStream? = await Self.withOptionalTimeout(0.8) {
+                await self.attemptOfficialPlatform(
+                    plat: plat,
+                    targetSong: song,
+                    originalSong: song,
+                    quality: quality,
+                    sourceKey: ownSourceKey,
+                    previewBox: previewBox,
+                    allowSkipProbeIfComplete: true
                 )
-                if metaCheck.isTrialOrIncomplete {
-                    if previewFallback == nil {
-                        var fb = stream
-                        fb.isTrial = true
-                        previewFallback = fb
-                    }
-                } else {
-                    let probe = await NativeNetProvider.shared.probeAudioStream(
-                        url: stream.url,
-                        headers: stream.headers,
-                        expectedDurationMs: song.durationMs,
-                        timeoutSec: 3.0
-                    )
-                    if !probe.isTrialOrIncomplete {
-                        var verified = stream
-                        if let badge = probe.detectedFormatBadge {
-                            verified.format = badge
-                        }
-                        putCachedStream(songKey: song.stableKey, quality: quality, stream: verified)
-                        return verified
-                    } else if probe.reason.contains("过小"), previewFallback == nil {
-                        var fb = stream
-                        fb.isTrial = true
-                        previewFallback = fb
-                    }
-                }
+            }
+            if let fastHit = fastOwn {
+                putCachedStream(songKey: song.stableKey, quality: quality, stream: fastHit)
+                return fastHit
             }
         }
 
-        // 阶段 B：并行执行「直连 LX 质量阶梯」与「3 路并发跨平台同曲搜索」
-        let otherPlatforms = tryOfficial || tryLx
+        // 阶段 B：全源并发竞速（原平台 + 全部直连 LX 并发首胜 + 3 路跨平台搜索 -> 跨平台官方与 LX 并发首胜）
+        let otherPlatformsRaw = (tryOfficial || tryLx)
             ? pluginManager.activePlatforms.filter { $0.sourceId != song.provider && ($0.canSearch() || $0.isForeignSongSource()) }
             : []
-
-        async let directLxTask: ResolvedAudioStream? = tryLx
-            ? resolveViaLxLadder(
-                targetSong: song,
-                desiredQuality: quality,
-                pluginManager: pluginManager,
-                blacklistLabels: blacklistLabels,
-                crossPlatform: false
-            )
-            : nil
-
-        async let matchedMapTask: [String: Song] = searchCrossPlatformMatches(
-            song: song,
-            platforms: otherPlatforms
-        )
-
-        let directLxStream = await directLxTask
-        if let hit = directLxStream {
-            putCachedStream(songKey: song.stableKey, quality: quality, stream: hit)
-            return hit
+        let rankedOtherKeys = healthTracker.rankSources(otherPlatformsRaw.map { "official:\($0.sourceId)" })
+        let otherPlatformOrderMap = Dictionary(uniqueKeysWithValues: rankedOtherKeys.enumerated().map { ($1, $0) })
+        let otherPlatforms = otherPlatformsRaw.sorted {
+            (otherPlatformOrderMap["official:\($0.sourceId)"] ?? Int.max) < (otherPlatformOrderMap["official:\($1.sourceId)"] ?? Int.max)
         }
 
-        let matchedByProvider = await matchedMapTask
-
-        // 按用户优先级顺序尝试其他官方平台完整源
-        if tryOfficial {
-            for plat in otherPlatforms where plat.canAudio() {
-                if isBlacklisted(plat.displayName, blacklist: blacklistLabels) { continue }
-                let targetSong: Song
-                if plat.isForeignSongSource() {
-                    targetSong = song
-                } else if let hit = matchedByProvider[plat.sourceId] {
-                    targetSong = hit
-                } else {
-                    continue
-                }
-                guard let stream = await Self.withOptionalTimeout(5.5, operation: { await plat.getAudioUrl(targetSong, quality: quality) }) else {
-                    continue
-                }
-                let expectedDur = max(song.durationMs, targetSong.durationMs)
-                let metaCheck = AudioStreamValidator.evaluateMetadata(
-                    url: stream.url,
-                    isTrialFlag: stream.isTrial,
-                    durationMs: stream.durationMs,
-                    bitrate: stream.bitrate,
-                    sizeBytes: stream.sizeBytes,
-                    expectedDurationMs: expectedDur
-                )
-                if metaCheck.isTrialOrIncomplete {
-                    if previewFallback == nil {
-                        var fb = stream
-                        fb.isTrial = true
-                        previewFallback = fb
-                    }
-                    continue
-                }
-                let probe = await NativeNetProvider.shared.probeAudioStream(
-                    url: stream.url,
-                    headers: stream.headers,
-                    expectedDurationMs: expectedDur,
-                    timeoutSec: 3.0
-                )
-                if !probe.isTrialOrIncomplete {
-                    var verified = stream
-                    if let badge = probe.detectedFormatBadge {
-                        verified.format = badge
-                    }
-                    putCachedStream(songKey: song.stableKey, quality: quality, stream: verified)
-                    return verified
+        let raceWinner: ResolvedAudioStream? = await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+            // 1) 原平台继续参与并发竞速（若前面 800ms 窗口未完成或属于未登录/VIP/冷却场景）
+            if let plat = ownPlatform,
+               !healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: ownSourceKey) {
+                group.addTask { [weak self] in
+                    guard let self = self else { return nil }
+                    return await self.attemptOfficialPlatform(
+                        plat: plat,
+                        targetSong: song,
+                        originalSong: song,
+                        quality: quality,
+                        sourceKey: ownSourceKey,
+                        previewBox: previewBox,
+                        allowSkipProbeIfComplete: true
+                    )
                 }
             }
-        }
 
-        // 阶段 C：跨平台 LX 联动（解决 Apple Music / B站 / 汽水等平台 LX 无直连 ID 的痛点）
-        if tryLx && !matchedByProvider.isEmpty {
-            let orderedKeys = otherPlatforms.map(\.sourceId).filter { matchedByProvider[$0] != nil }
-            for sid in orderedKeys {
-                guard let matchedSong = matchedByProvider[sid] else { continue }
-                if let hit = await resolveViaLxLadder(
-                    targetSong: matchedSong,
-                    desiredQuality: quality,
-                    pluginManager: pluginManager,
-                    blacklistLabels: blacklistLabels,
-                    crossPlatform: true,
-                    expectedDurationMs: max(song.durationMs, matchedSong.durationMs)
-                ) {
-                    putCachedStream(songKey: song.stableKey, quality: quality, stream: hit)
+            // 2) 所有支持原平台的 LX 音源并发竞速（首胜即返回，不被坏源串行卡死）
+            if tryLx {
+                let lxPlat = PlatformBrandHelper.toLxPlatform(song.provider)
+                let directRuntimes = self.rankedLxRuntimes(
+                    pluginManager.activeLxRuntimes().filter { $0.supportsPlatform(lxPlat) }
+                )
+                for lx in directRuntimes {
+                    group.addTask { [weak self] in
+                        guard let self = self else { return nil }
+                        return await self.resolveSingleLxRuntime(
+                            lx: lx,
+                            targetSong: song,
+                            originalSongKey: song.stableKey,
+                            desiredQuality: quality,
+                            pluginManager: pluginManager,
+                            blacklistLabels: blacklistLabels,
+                            crossPlatform: false,
+                            expectedDurationMs: song.durationMs
+                        )
+                    }
+                }
+            }
+
+            // 3) 跨平台 3 路并发搜索 -> 跨平台官方源 & 跨平台 LX 并发首胜
+            if !otherPlatforms.isEmpty {
+                group.addTask { [weak self] in
+                    guard let self = self else { return nil }
+                    return await self.raceCrossPlatformSources(
+                        song: song,
+                        platforms: otherPlatforms,
+                        quality: quality,
+                        tryOfficial: tryOfficial,
+                        tryLx: tryLx,
+                        pluginManager: pluginManager,
+                        blacklistLabels: blacklistLabels,
+                        previewBox: previewBox
+                    )
+                }
+            }
+
+            for await result in group {
+                if let hit = result {
+                    group.cancelAll()
                     return hit
                 }
             }
+            return nil
         }
 
-        // 阶段 D：仅在所有完整源均不可用时返回试听兜底（不写入 15 分钟缓存）
-        if var fb = previewFallback {
+        if let winner = raceWinner {
+            putCachedStream(songKey: song.stableKey, quality: quality, stream: winner)
+            return winner
+        }
+
+        // 阶段 C：仅在所有完整源均不可用时返回试听兜底（绝不写入 15 分钟缓存）
+        if var fb = previewBox.get() {
             if !fb.sourceLabel.contains("试听") {
                 fb.sourceLabel = "\(fb.sourceLabel) · 试听"
             }
@@ -262,74 +243,253 @@ final class SourceSwitcher: @unchecked Sendable {
         return nil
     }
 
-    private func resolveViaLxLadder(
+    private func attemptOfficialPlatform(
+        plat: ScriptPlatform,
         targetSong: Song,
+        originalSong: Song,
+        quality: AudioQuality,
+        sourceKey: String,
+        previewBox: PreviewFallbackBox,
+        allowSkipProbeIfComplete: Bool
+    ) async -> ResolvedAudioStream? {
+        let startMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let stream = await Self.withOptionalTimeout(5.0, operation: { await plat.getAudioUrl(targetSong, quality: quality) }) else {
+            if !Task.isCancelled {
+                healthTracker.recordFailure(sourceKey: sourceKey)
+                healthTracker.recordTrackFailure(songKey: originalSong.stableKey, sourceKey: sourceKey)
+            }
+            return nil
+        }
+        let expectedDur = max(originalSong.durationMs, targetSong.durationMs)
+        let metaCheck = AudioStreamValidator.evaluateMetadata(
+            url: stream.url,
+            isTrialFlag: stream.isTrial,
+            durationMs: stream.durationMs,
+            bitrate: stream.bitrate,
+            sizeBytes: stream.sizeBytes,
+            expectedDurationMs: expectedDur
+        )
+        if metaCheck.isTrialOrIncomplete {
+            var fb = stream
+            fb.isTrial = true
+            previewBox.setIfEmpty(fb)
+            healthTracker.recordTrackFailure(songKey: originalSong.stableKey, sourceKey: sourceKey)
+            return nil
+        }
+
+        // 轻量探测优化：官方源元数据已明确完整（durationMs > 0 且非试听）时跳过阻塞的 3s Range 探测，
+        // 交由 AVPlayer readyToPlay 二次时长校验 + 失败自动切源兜底，显著降低推荐页点歌首帧延迟。
+        if allowSkipProbeIfComplete && stream.durationMs > 0 && !stream.isTrial {
+            let latency = Int64(Date().timeIntervalSince1970 * 1000) - startMs
+            healthTracker.recordSuccess(sourceKey: sourceKey, latencyMs: latency)
+            return stream
+        }
+
+        let probe = await NativeNetProvider.shared.probeAudioStream(
+            url: stream.url,
+            headers: stream.headers,
+            expectedDurationMs: expectedDur,
+            timeoutSec: 2.0
+        )
+        if probe.isTrialOrIncomplete {
+            if probe.reason.contains("过小") {
+                var fb = stream
+                fb.isTrial = true
+                previewBox.setIfEmpty(fb)
+            }
+            healthTracker.recordFailure(sourceKey: sourceKey)
+            healthTracker.recordTrackFailure(songKey: originalSong.stableKey, sourceKey: sourceKey)
+            return nil
+        }
+        var verified = stream
+        if let badge = probe.detectedFormatBadge {
+            verified.format = badge
+        }
+        let latency = Int64(Date().timeIntervalSince1970 * 1000) - startMs
+        healthTracker.recordSuccess(sourceKey: sourceKey, latencyMs: latency)
+        return verified
+    }
+
+    private func raceCrossPlatformSources(
+        song: Song,
+        platforms: [ScriptPlatform],
+        quality: AudioQuality,
+        tryOfficial: Bool,
+        tryLx: Bool,
+        pluginManager: PluginManager,
+        blacklistLabels: Set<String>,
+        previewBox: PreviewFallbackBox
+    ) async -> ResolvedAudioStream? {
+        // 先处理无需搜索的外源插件（例如 Apple Music/聚合外源）
+        var foreignDirect: [ScriptPlatform] = []
+        if tryOfficial {
+            foreignDirect = platforms.filter {
+                $0.isForeignSongSource() && $0.canAudio() && !isBlacklisted($0.displayName, blacklist: blacklistLabels)
+            }
+        }
+        let matchedByProvider = await searchCrossPlatformMatches(song: song, platforms: platforms)
+        guard !Task.isCancelled else { return nil }
+
+        return await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+            for plat in foreignDirect {
+                let sKey = "official:\(plat.sourceId)"
+                if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) { continue }
+                group.addTask { [weak self] in
+                    guard let self = self else { return nil }
+                    return await self.attemptOfficialPlatform(
+                        plat: plat,
+                        targetSong: song,
+                        originalSong: song,
+                        quality: quality,
+                        sourceKey: sKey,
+                        previewBox: previewBox,
+                        allowSkipProbeIfComplete: false
+                    )
+                }
+            }
+
+            if tryOfficial {
+                for plat in platforms where !plat.isForeignSongSource() && plat.canAudio() {
+                    guard let matched = matchedByProvider[plat.sourceId] else { continue }
+                    if isBlacklisted(plat.displayName, blacklist: blacklistLabels) { continue }
+                    let sKey = "official:\(plat.sourceId)"
+                    if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) { continue }
+                    group.addTask { [weak self] in
+                        guard let self = self else { return nil }
+                        return await self.attemptOfficialPlatform(
+                            plat: plat,
+                            targetSong: matched,
+                            originalSong: song,
+                            quality: quality,
+                            sourceKey: sKey,
+                            previewBox: previewBox,
+                            allowSkipProbeIfComplete: true
+                        )
+                    }
+                }
+            }
+
+            if tryLx && !matchedByProvider.isEmpty {
+                let allLx = self.rankedLxRuntimes(pluginManager.activeLxRuntimes())
+                for plat in platforms {
+                    guard let matchedSong = matchedByProvider[plat.sourceId] else { continue }
+                    let lxPlat = PlatformBrandHelper.toLxPlatform(matchedSong.provider)
+                    let supporting = allLx.filter { $0.supportsPlatform(lxPlat) }
+                    for lx in supporting {
+                        group.addTask { [weak self] in
+                            guard let self = self else { return nil }
+                            return await self.resolveSingleLxRuntime(
+                                lx: lx,
+                                targetSong: matchedSong,
+                                originalSongKey: song.stableKey,
+                                desiredQuality: quality,
+                                pluginManager: pluginManager,
+                                blacklistLabels: blacklistLabels,
+                                crossPlatform: true,
+                                expectedDurationMs: max(song.durationMs, matchedSong.durationMs)
+                            )
+                        }
+                    }
+                }
+            }
+
+            for await result in group {
+                if let hit = result {
+                    group.cancelAll()
+                    return hit
+                }
+            }
+            return nil
+        }
+    }
+
+    private func rankedLxRuntimes(_ runtimes: [LxRuntime]) -> [LxRuntime] {
+        guard runtimes.count > 1 else { return runtimes }
+        let orderedKeys = healthTracker.rankSources(runtimes.map { "lx:\($0.id)" })
+        let orderMap = Dictionary(uniqueKeysWithValues: orderedKeys.enumerated().map { ($1, $0) })
+        return runtimes.sorted {
+            (orderMap["lx:\($0.id)"] ?? Int.max) < (orderMap["lx:\($1.id)"] ?? Int.max)
+        }
+    }
+
+    private func resolveSingleLxRuntime(
+        lx: LxRuntime,
+        targetSong: Song,
+        originalSongKey: String,
         desiredQuality: AudioQuality,
         pluginManager: PluginManager,
         blacklistLabels: Set<String>,
         crossPlatform: Bool,
-        expectedDurationMs: Int64? = nil
+        expectedDurationMs: Int64
     ) async -> ResolvedAudioStream? {
         let lxPlat = PlatformBrandHelper.toLxPlatform(targetSong.provider)
+        let baseName = lx.metadata.name.isEmpty ? "洛雪音源" : lx.metadata.name
+        let sourceLabel = crossPlatform
+            ? "\(baseName)（\(PlatformBrandHelper.shortName(for: targetSong.provider))）"
+            : baseName
+        if isBlacklisted(baseName, blacklist: blacklistLabels) || isBlacklisted(sourceLabel, blacklist: blacklistLabels) {
+            return nil
+        }
+        let sKey = "lx:\(lx.id)"
+        let trackSKey = "lx:\(lx.id):\(lxPlat)"
+        if healthTracker.hasRecentTrackFailure(songKey: originalSongKey, sourceKey: trackSKey) {
+            return nil
+        }
+        let declared = lx.getPlatforms().first { $0.platform == lxPlat }?.qualities.map { $0.lowercased() } ?? []
         let chain = AudioStreamValidator.qualityFallbackChainForLx(desiredQuality)
-        let runtimes = pluginManager.activeLxRuntimes().filter { $0.supportsPlatform(lxPlat) }
-        guard !runtimes.isEmpty else { return nil }
+        let startMs = Int64(Date().timeIntervalSince1970 * 1000)
 
-        let expDur = expectedDurationMs ?? targetSong.durationMs
-        for lx in runtimes {
-            let baseName = lx.metadata.name.isEmpty ? "洛雪音源" : lx.metadata.name
-            let sourceLabel = crossPlatform
-                ? "\(baseName)（\(PlatformBrandHelper.shortName(for: targetSong.provider))）"
-                : baseName
-            if isBlacklisted(baseName, blacklist: blacklistLabels) || isBlacklisted(sourceLabel, blacklist: blacklistLabels) {
+        for qToken in chain {
+            if Task.isCancelled { return nil }
+            if !declared.isEmpty && !declared.contains(qToken.lowercased()) {
                 continue
             }
-            let declared = lx.getPlatforms().first { $0.platform == lxPlat }?.qualities.map { $0.lowercased() } ?? []
-            for qToken in chain {
-                if !declared.isEmpty && !declared.contains(qToken.lowercased()) {
-                    continue
-                }
-                let urlResult: String? = await Self.withOptionalTimeout(5.5) {
-                    try? await lx.getMusicUrl(
-                        lxPlatform: lxPlat,
-                        quality: qToken,
-                        songId: targetSong.id,
-                        title: targetSong.title,
-                        artist: targetSong.artistText,
-                        albumName: targetSong.album?.name ?? "",
-                        timeoutSec: 5.5
-                    )
-                }
-                guard let url = urlResult, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    continue
-                }
-                let metaCheck = AudioStreamValidator.evaluateMetadata(
-                    url: url,
-                    isTrialFlag: false,
-                    durationMs: 0,
-                    bitrate: 0,
-                    sizeBytes: 0,
-                    expectedDurationMs: expDur
-                )
-                if metaCheck.isTrialOrIncomplete { continue }
-                let headers = ["User-Agent": defaultBrowserUserAgent]
-                let probe = await NativeNetProvider.shared.probeAudioStream(
-                    url: url,
-                    headers: headers,
-                    expectedDurationMs: expDur,
-                    timeoutSec: 3.0
-                )
-                if probe.isTrialOrIncomplete { continue }
-                pluginManager.markLxResolveResult(lx.id, ok: true, detail: "\(lxPlat) · \(qToken)")
-                return ResolvedAudioStream(
-                    url: url,
-                    headers: headers,
-                    sourceLabel: sourceLabel,
+            let urlResult: String? = await Self.withOptionalTimeout(4.5) {
+                try? await lx.getMusicUrl(
+                    lxPlatform: lxPlat,
                     quality: qToken,
-                    isLx: true,
-                    format: probe.detectedFormatBadge ?? ""
+                    songId: targetSong.id,
+                    title: targetSong.title,
+                    artist: targetSong.artistText,
+                    albumName: targetSong.album?.name ?? "",
+                    timeoutSec: 4.5
                 )
             }
+            guard let url = urlResult, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+            let metaCheck = AudioStreamValidator.evaluateMetadata(
+                url: url,
+                isTrialFlag: false,
+                durationMs: 0,
+                bitrate: 0,
+                sizeBytes: 0,
+                expectedDurationMs: expectedDurationMs
+            )
+            if metaCheck.isTrialOrIncomplete { continue }
+            let headers = ["User-Agent": defaultBrowserUserAgent]
+            let probe = await NativeNetProvider.shared.probeAudioStream(
+                url: url,
+                headers: headers,
+                expectedDurationMs: expectedDurationMs,
+                timeoutSec: 2.0
+            )
+            if probe.isTrialOrIncomplete { continue }
+            let latency = Int64(Date().timeIntervalSince1970 * 1000) - startMs
+            healthTracker.recordSuccess(sourceKey: sKey, latencyMs: latency)
+            pluginManager.markLxResolveResult(lx.id, ok: true, detail: "\(lxPlat) · \(qToken)")
+            return ResolvedAudioStream(
+                url: url,
+                headers: headers,
+                sourceLabel: sourceLabel,
+                quality: qToken,
+                isLx: true,
+                format: probe.detectedFormatBadge ?? ""
+            )
+        }
+        if !Task.isCancelled {
+            healthTracker.recordFailure(sourceKey: sKey)
+            healthTracker.recordTrackFailure(songKey: originalSongKey, sourceKey: trackSKey)
             pluginManager.markLxResolveResult(lx.id, ok: false, detail: "未返回有效完整地址")
         }
         return nil
@@ -701,5 +861,22 @@ final class SourceSwitcher: @unchecked Sendable {
             group.cancelAll()
             return first
         }
+    }
+}
+
+private final class PreviewFallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: ResolvedAudioStream?
+
+    func setIfEmpty(_ stream: ResolvedAudioStream) {
+        lock.lock()
+        if value == nil { value = stream }
+        lock.unlock()
+    }
+
+    func get() -> ResolvedAudioStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

@@ -416,22 +416,59 @@ final class PluginRuntime: SandboxBridge, @unchecked Sendable {
 
     // MARK: - Async Dispatch
 
+    static func parseWebSessionOptions(_ opts: [String: Any], defaultTitle: String) -> (
+        title: String,
+        url: String,
+        cookieDomains: [String],
+        finishCookies: [String],
+        finishUrlPrefixes: [String],
+        finishButton: String?,
+        initialCookies: [[String: String]],
+        userAgent: String?
+    ) {
+        let url = opts["url"] as? String ?? ""
+        let title = (opts["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultTitle
+        let domains = readStringOrListStatic(opts, keys: ["cookieDomains"])
+        var finishCookies = readStringOrListStatic(opts, keys: ["finishCookies", "targetCookies"])
+        var finishPrefixes = readStringOrListStatic(opts, keys: ["finishUrlPrefixes", "finishUrlPrefix", "closeOnUrlContains"])
+        var finishButton = (opts["finishButton"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+
+        if let finish = opts["finish"] as? [String: Any] {
+            finishCookies.append(contentsOf: readStringOrListStatic(finish, keys: ["cookie", "cookies"]))
+            finishPrefixes.append(contentsOf: readStringOrListStatic(finish, keys: ["urlPrefix", "urlPrefixes"]))
+            if finishButton == nil, let btn = finish["button"] as? String {
+                let trimmed = btn.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { finishButton = trimmed }
+            }
+        }
+        finishCookies = Array(NSOrderedSet(array: finishCookies)) as? [String] ?? finishCookies
+        finishPrefixes = Array(NSOrderedSet(array: finishPrefixes)) as? [String] ?? finishPrefixes
+
+        var initialCookies: [[String: String]] = []
+        if let rawCookies = opts["cookies"] as? [[String: Any]] {
+            for item in rawCookies {
+                var strMap: [String: String] = [:]
+                for (k, v) in item { strMap[k] = String(describing: v) }
+                if !strMap.isEmpty { initialCookies.append(strMap) }
+            }
+        }
+        let ua = (opts["userAgent"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (title, url, domains, finishCookies, finishPrefixes, finishButton, initialCookies, ua)
+    }
+
     private func handleWebSession(callId: Int, args: [Any]) {
         let opts = args.first as? [String: Any] ?? [:]
-        let url = opts["url"] as? String ?? ""
-        let title = (opts["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? manifest.name
-        let domains = readStringOrList(opts, keys: ["cookieDomains"])
-        let finishCookies = readStringOrList(opts, keys: ["finishCookies", "targetCookies"])
-        let finishPrefixes = readStringOrList(opts, keys: ["finishUrlPrefixes", "finishUrlPrefix", "closeOnUrlContains"])
-        let ua = (opts["userAgent"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let parsed = Self.parseWebSessionOptions(opts, defaultTitle: manifest.name)
 
         onOpenWebSession(WebSessionRequest(
-            title: title,
-            url: url,
-            cookieDomains: domains,
-            finishCookies: finishCookies,
-            finishUrlPrefixes: finishPrefixes,
-            userAgent: ua
+            title: parsed.title,
+            url: parsed.url,
+            cookieDomains: parsed.cookieDomains,
+            finishCookies: parsed.finishCookies,
+            finishUrlPrefixes: parsed.finishUrlPrefixes,
+            finishButton: parsed.finishButton,
+            initialCookies: parsed.initialCookies,
+            userAgent: parsed.userAgent
         ) { [weak self] cookies, finalUrl, cancelled in
             guard let self = self else { return }
             if cancelled {
@@ -534,6 +571,10 @@ final class PluginRuntime: SandboxBridge, @unchecked Sendable {
     // MARK: - Helpers
 
     private func readStringOrList(_ opts: [String: Any], keys: [String]) -> [String] {
+        Self.readStringOrListStatic(opts, keys: keys)
+    }
+
+    static func readStringOrListStatic(_ opts: [String: Any], keys: [String]) -> [String] {
         var out: [String] = []
         for k in keys {
             if let s = opts[k] as? String, !s.isEmpty { out.append(s) }

@@ -46,6 +46,7 @@ final class AppRuntime {
 
     // 播放设置镜像
     var streamCacheEnabled: Bool
+    var preloadNextAudio: Bool
     var cacheLimitMb: Int
     var lyricOffsetMs: Int64
     var showLyricTranslation: Bool
@@ -66,6 +67,7 @@ final class AppRuntime {
         self.navLayoutMode = p.navLayoutMode
         self.navTabOrder = p.navTabOrder
         self.streamCacheEnabled = p.streamCacheEnabled
+        self.preloadNextAudio = p.preloadNextAudio
         self.cacheLimitMb = p.cacheLimitMb
         self.lyricOffsetMs = p.lyricOffsetMs
         self.showLyricTranslation = p.showLyricTranslation
@@ -399,11 +401,25 @@ final class AppRuntime {
         accounts.removeAll { $0.provider == record.provider }
         accounts.append(record)
         prefs.saveAccounts(accounts)
+        if let plat = pluginManager.platform(for: record.provider),
+           let data = record.credentialsJson.data(using: .utf8),
+           let creds = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+           !creds.isEmpty {
+            Task { await plat.restoreSession(credentials: creds) }
+        }
     }
 
     func removeAccount(provider: String) {
         accounts.removeAll { $0.provider == provider }
         prefs.saveAccounts(accounts)
+        if let plat = pluginManager.platform(for: provider) {
+            Task { await plat.logout() }
+        }
+    }
+
+    func updatePreloadNextAudio(_ enabled: Bool) {
+        preloadNextAudio = enabled
+        prefs.preloadNextAudio = enabled
     }
 
     // MARK: - WebDAV
