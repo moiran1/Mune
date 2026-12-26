@@ -1,5 +1,17 @@
 # 更新日志
 
+## [v0.4.1] - 2026-12-26
+
+修复社区插件源拉取与 `.codaplugin` 安装报「不是有效包」的问题：
+
+### 修复与改进
+- **对齐原版 Coda 干净下载通道（`NativeNetProvider.downloadPluginAsset`）**：保留默认 Cookie 与重定向策略，不再向插件下载链接强行注入 Mobile Safari UA（避免网关返回 HTML 挑战页）；HTTP `403`/`406` 自动带浏览器 UA 重试。
+- **支持 GitHub `/blob/` 转换、`jsDelivr` 镜像与 LFS 指针自动跳转**：拉取 `raw.githubusercontent.com` 失败时自动回退 `cdn.jsdelivr.net`；下载到 Git LFS 指针文本时自动切至 `media.githubusercontent.com` 拉取真实 `.codaplugin` 二进制包。
+- **兼容更多插件源索引格式与相对路径**：`PluginManifestValidator.parsePluginIndex` 新增兼容 `list` / `sources` / `data.plugins` 及 `download_url` / `packageUrl` / `package` / `file` / `src`，并基于订阅源 URL 自动补全相对路径；`looksLikeZipArchive` 支持扫描尾部 EOCD 兼容带前置字节的 ZIP 包。
+- **诊断信息增强**：下载或安装失败时记录完整 HTTP 状态码、`Content-Type`、文件体积、最终 URL 与内容预览至诊断日志，并在插件设置页常驻显示最近报错详情。
+
+---
+
 ## [v0.4.0] - 2026-12-26
 
 彻底修复 SideStore 侧载黑边与 `Info.plist` 覆写问题，上线 SideStore/AltStore 自动更新源，并批量补齐对齐原版 Coda `v0.1.7` 与系统级体验：

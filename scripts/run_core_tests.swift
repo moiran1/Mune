@@ -411,6 +411,39 @@ struct CoreTestRunner {
         prefV4.crossfadeDurationSec = 3.0
         check(prefV4.matchOnlySourceIds == ["qq", "kuwo"] && prefV4.crossfadeDurationSec == 3.0, "v0.4.0 偏好 matchOnly/crossfade 持久化")
 
+        // 10. v0.4.1 插件下载与索引兼容性测试
+        check(
+            PluginManifestValidator.resolveUrl("https://github.com/u/r/blob/main/plugins/index.json")
+                == "https://raw.githubusercontent.com/u/r/main/plugins/index.json",
+            "GitHub /blob/ 自动转为 raw"
+        )
+        check(
+            PluginManifestValidator.resolveUrl("./netease.codaplugin", relativeTo: "https://example.com/repo/index.json")
+                == "https://example.com/repo/netease.codaplugin",
+            "插件相对路径补全"
+        )
+        check(
+            PluginManifestValidator.lfsMediaUrl(for: "https://raw.githubusercontent.com/u/r/main/a.codaplugin")
+                == "https://media.githubusercontent.com/media/u/r/main/a.codaplugin",
+            "GitHub LFS 媒体地址生成"
+        )
+        check(
+            PluginManifestValidator.jsdelivrMirrorUrl(for: "https://raw.githubusercontent.com/u/r/main/index.json")
+                == "https://cdn.jsdelivr.net/gh/u/r@main/index.json",
+            "jsDelivr 镜像地址生成"
+        )
+        let validZip = MiniZipReader.makeStoredZip(["plugin.json": Data("{\"id\":\"z\",\"name\":\"z\"}".utf8)])
+        var prefixedZip = Data("PREFIX".utf8)
+        prefixedZip.append(validZip)
+        check(PluginManifestValidator.looksLikeZipArchive(validZip), "标准 ZIP 包识别")
+        check(PluginManifestValidator.looksLikeZipArchive(prefixedZip), "带前置字节 ZIP 包 EOCD 识别")
+        check(!PluginManifestValidator.looksLikeZipArchive(Data("<html>error</html>".utf8)), "HTML 错误页拒绝为 ZIP")
+        let aliasIndexJson = """
+        { "data": { "plugins": [ { "id": "p1", "name": "测试", "version": "1.0.0", "download_url": "./p1.codaplugin" } ] } }
+        """
+        let aliasItems = PluginManifestValidator.parsePluginIndex(aliasIndexJson, baseUrl: "https://example.com/dir/index.json")
+        check(aliasItems.count == 1 && aliasItems[0].url == "https://example.com/dir/p1.codaplugin", "插件索引兼容 data.plugins + download_url + 相对路径")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

@@ -103,13 +103,16 @@ final class PluginManager {
     }
 
     func fetchPluginIndex(from rawUrl: String) async throws -> [PluginSourceIndexItem] {
-        let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 20)
-        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
-        let items = PluginManifestValidator.parsePluginIndex(text)
+        let urlStr = PluginManifestValidator.resolveUrl(rawUrl)
+        let asset = try await netProvider.downloadPluginAsset(url: urlStr, timeoutSec: 25)
+        let text = Self.stripBom(String(decoding: asset.data, as: UTF8.self))
+        let items = PluginManifestValidator.parsePluginIndex(text, baseUrl: asset.finalUrl)
         guard !items.isEmpty else {
-            throw HostCryptoError.invalidInput("未在该地址解析到有效插件目录")
+            let preview = String(text.prefix(100)).replacingOccurrences(of: "\n", with: " ")
+            onLog("plugin", "error", "插件源目录解析为空 [HTTP \(asset.statusCode), \(asset.contentType)] \(asset.finalUrl) 预览：\(preview)")
+            throw HostCryptoError.invalidInput("未解析到有效插件目录（HTTP \(asset.statusCode)，\(asset.contentType.isEmpty ? "未知类型" : asset.contentType)）")
         }
+        onLog("plugin", "info", "已拉取插件源目录（\(items.count) 项）：\(asset.finalUrl)")
         await MainActor.run {
             self.addPluginSource(urlStr)
         }
@@ -117,12 +120,17 @@ final class PluginManager {
     }
 
     func installPluginFromUrl(_ rawUrl: String, sourceUrl: String = "", accounts: [AccountRecord] = []) async throws -> InstalledPluginRecord {
-        let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 45)
-        guard data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B else {
-            throw HostCryptoError.invalidInput("下载内容不是有效的 .codaplugin ZIP 包")
+        let urlStr = PluginManifestValidator.resolveUrl(rawUrl, relativeTo: sourceUrl.isEmpty ? nil : sourceUrl)
+        let asset = try await netProvider.downloadPluginAsset(url: urlStr, timeoutSec: 45)
+        guard PluginManifestValidator.looksLikeZipArchive(asset.data) else {
+            let preview = String(decoding: asset.data.prefix(100), as: UTF8.self)
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: " ")
+            let detail = "HTTP \(asset.statusCode) · \(asset.contentType.isEmpty ? "未知类型" : asset.contentType) · \(asset.data.count) B"
+            onLog("plugin", "error", "插件包非有效 ZIP [\(detail)] \(asset.finalUrl) 预览：\(preview)")
+            throw HostCryptoError.invalidInput("下载内容不是有效的 .codaplugin ZIP 包（\(detail)），请查看诊断日志")
         }
-        return try await installPluginZipData(data, sourceUrl: sourceUrl.isEmpty ? urlStr : sourceUrl, accounts: accounts)
+        return try await installPluginZipData(asset.data, sourceUrl: sourceUrl.isEmpty ? urlStr : sourceUrl, accounts: accounts)
     }
 
     // MARK: - Auto Update Check
@@ -142,9 +150,9 @@ final class PluginManager {
                 group.addTask { [weak self] in
                     guard let self = self else { return (src, nil) }
                     do {
-                        let (data, _) = try await self.netProvider.downloadData(url: src, timeoutSec: 15)
-                        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
-                        return (src, PluginManifestValidator.parsePluginIndex(text))
+                        let asset = try await self.netProvider.downloadPluginAsset(url: src, timeoutSec: 20)
+                        let text = Self.stripBom(String(decoding: asset.data, as: UTF8.self))
+                        return (src, PluginManifestValidator.parsePluginIndex(text, baseUrl: asset.finalUrl))
                     } catch {
                         return (src, nil)
                     }
@@ -349,14 +357,14 @@ final class PluginManager {
 
     /// 识别 URL 类型：ZIP 直接安装、索引源仅订阅并拉取列表（不强行全装）、脚本按洛雪安装。
     func importFromUrl(_ rawUrl: String, accounts: [AccountRecord]) async throws -> (message: String, fetchedIndex: [PluginSourceIndexItem]?) {
-        let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 30)
-        if data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B {
-            let rec = try await installPluginZipData(data, sourceUrl: urlStr, accounts: accounts)
+        let urlStr = PluginManifestValidator.resolveUrl(rawUrl)
+        let asset = try await netProvider.downloadPluginAsset(url: urlStr, timeoutSec: 35)
+        if PluginManifestValidator.looksLikeZipArchive(asset.data) {
+            let rec = try await installPluginZipData(asset.data, sourceUrl: urlStr, accounts: accounts)
             return ("已安装插件：\(rec.manifest.name) v\(rec.manifest.version)", nil)
         }
-        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
-        let indexItems = PluginManifestValidator.parsePluginIndex(text)
+        let text = Self.stripBom(String(decoding: asset.data, as: UTF8.self))
+        let indexItems = PluginManifestValidator.parsePluginIndex(text, baseUrl: asset.finalUrl)
         if !indexItems.isEmpty {
             await MainActor.run { self.addPluginSource(urlStr) }
             return ("已拉取插件源目录（共 \(indexItems.count) 个），请自行选择安装", indexItems)

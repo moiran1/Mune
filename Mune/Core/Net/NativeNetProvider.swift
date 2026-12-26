@@ -41,6 +41,13 @@ struct NetResponse: Sendable {
     var bodyText: String?
 }
 
+struct DownloadedAsset: Sendable {
+    let data: Data
+    let statusCode: Int
+    let contentType: String
+    let finalUrl: String
+}
+
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -183,6 +190,78 @@ final class NativeNetProvider: @unchecked Sendable {
         }
         let (data, resp) = try await session.data(for: request)
         return (data, resp as? HTTPURLResponse)
+    }
+
+    /// 干净的插件/索引下载通道（对齐原版 Coda `PluginManager.download`）：
+    /// - 保留默认 Cookie 与重定向，不强行伪装 Mobile Safari UA（避免网关返回 HTML 挑战页）；
+    /// - 403/406 自动带浏览器 UA 重试一次；
+    /// - `raw.githubusercontent.com` 失败自动回退 `cdn.jsdelivr.net` 镜像；
+    /// - 识别 GitHub LFS 指针文本并自动切换 `media.githubusercontent.com` 重下。
+    func downloadPluginAsset(url rawUrl: String, timeoutSec: TimeInterval = 45) async throws -> DownloadedAsset {
+        let normalized = PluginManifestValidator.resolveUrl(rawUrl)
+        guard let primaryUrl = URL(string: normalized) else {
+            throw HostCryptoError.invalidInput("无效的下载地址：\(rawUrl)")
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeoutSec
+        cfg.timeoutIntervalForResource = max(timeoutSec, 60)
+        let cleanSession = URLSession(configuration: cfg)
+        defer { cleanSession.finishTasksAndInvalidate() }
+
+        func performFetch(_ target: URL, withBrowserUA: Bool) async throws -> DownloadedAsset {
+            var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
+            req.setValue("*/*", forHTTPHeaderField: "Accept")
+            if withBrowserUA {
+                req.setValue(defaultBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+            }
+            let (data, resp) = try await cleanSession.data(for: req)
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let ct = http?.mimeType ?? (http?.value(forHTTPHeaderField: "Content-Type") ?? "")
+            let finalUrl = http?.url?.absoluteString ?? target.absoluteString
+            return DownloadedAsset(data: data, statusCode: status, contentType: ct, finalUrl: finalUrl)
+        }
+
+        var asset: DownloadedAsset
+        do {
+            asset = try await performFetch(primaryUrl, withBrowserUA: false)
+            if asset.statusCode == 403 || asset.statusCode == 406 {
+                asset = try await performFetch(primaryUrl, withBrowserUA: true)
+            }
+        } catch {
+            if let mirror = PluginManifestValidator.jsdelivrMirrorUrl(for: normalized),
+               let mirrorUrl = URL(string: mirror) {
+                asset = try await performFetch(mirrorUrl, withBrowserUA: false)
+            } else {
+                throw error
+            }
+        }
+
+        if !(200...299).contains(asset.statusCode) {
+            if let mirror = PluginManifestValidator.jsdelivrMirrorUrl(for: normalized),
+               let mirrorUrl = URL(string: mirror),
+               let fallback = try? await performFetch(mirrorUrl, withBrowserUA: false),
+               (200...299).contains(fallback.statusCode) {
+                asset = fallback
+            } else {
+                throw HostCryptoError.invalidInput("HTTP \(asset.statusCode)（\(asset.finalUrl)）")
+            }
+        }
+
+        // GitHub LFS 指针自动跳转 media.githubusercontent.com
+        if asset.data.count < 512,
+           let text = String(data: asset.data, encoding: .utf8),
+           text.hasPrefix("version https://git-lfs.github.com/spec/v1"),
+           let lfsUrlStr = PluginManifestValidator.lfsMediaUrl(for: normalized),
+           let lfsUrl = URL(string: lfsUrlStr) {
+            let lfsAsset = try await performFetch(lfsUrl, withBrowserUA: false)
+            if (200...299).contains(lfsAsset.statusCode) {
+                asset = lfsAsset
+            }
+        }
+
+        return asset
     }
 
     /// 轻量音频探测（Range: bytes=0-41，短超时）：仅对明确 403/404/410/5xx、HTML/JSON 错误页或确认过小的试听文件拦截；

@@ -36,6 +36,7 @@ struct SettingsView: View {
     @State private var fetchedSourceUrl = ""
     @State private var fetchingIndex = false
     @State private var installingUrl = ""
+    @State private var lastPluginError = ""
     @State private var showPasteScript = false
     @State private var pasteScriptText = ""
     @State private var webDavUrl = ""
@@ -665,6 +666,27 @@ struct SettingsView: View {
                 }
             }
 
+            // 错误详情常驻提示（不再只靠 2.3s Toast）
+            if !lastPluginError.isEmpty {
+                Section("最近操作报错") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(lastPluginError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                        HStack {
+                            Button("查看诊断日志") { showLogs = true }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                            Spacer()
+                            Button("清除") { lastPluginError = "" }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
             // 可选安装目录
             if fetchingIndex {
                 Section("插件源目录") {
@@ -702,9 +724,12 @@ struct SettingsView: View {
                                     Task {
                                         do {
                                             let rec = try await pm.installPluginFromUrl(item.url, sourceUrl: fetchedSourceUrl, accounts: app.accounts)
+                                            await MainActor.run { lastPluginError = "" }
                                             app.showToast("已安装 \(rec.manifest.name) v\(rec.manifest.version)")
                                         } catch {
-                                            app.showToast("安装失败：\(error.localizedDescription)")
+                                            let msg = "安装「\(item.name)」失败：\(error.localizedDescription)"
+                                            await MainActor.run { lastPluginError = msg }
+                                            app.showToast(msg)
                                         }
                                         await MainActor.run { installingUrl = "" }
                                     }
@@ -968,17 +993,20 @@ struct SettingsView: View {
     private func fetchIndex(from url: String, pm: PluginManager) {
         fetchingIndex = true
         fetchedSourceUrl = url
+        lastPluginError = ""
         Task {
             do {
                 let items = try await pm.fetchPluginIndex(from: url)
                 await MainActor.run {
                     fetchedIndex = items
                     fetchingIndex = false
+                    lastPluginError = ""
                     app.showToast("已拉取 \(items.count) 个插件，请自行选择安装")
                 }
             } catch {
                 await MainActor.run {
                     fetchingIndex = false
+                    lastPluginError = "拉取目录失败：\(error.localizedDescription)"
                     app.showToast("拉取目录失败：\(error.localizedDescription)")
                 }
             }

@@ -108,7 +108,93 @@ enum PluginManifestValidator {
         )
     }
 
-    static func parsePluginIndex(_ rawJson: String) -> [PluginSourceIndexItem] {
+    /// 规范化插件源 / 下载链接：支持相对路径补全、GitHub `/blob/` 自动转 `raw` 与未编码中文/空格安全编码。
+    static func resolveUrl(_ rawUrl: String, relativeTo baseUrl: String? = nil) -> String {
+        var trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("//") {
+            trimmed = "https:\(trimmed)"
+        }
+        // GitHub 网页链 /blob/ -> raw.githubusercontent.com
+        if let converted = convertGitHubBlobToRaw(trimmed) {
+            return converted
+        }
+        // 已是完整 HTTP(S) URL
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            if URL(string: trimmed) != nil { return trimmed }
+            return trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+        }
+        // 相对路径基于订阅源 URL 解析
+        if let base = baseUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty,
+           let baseURLObj = URL(string: base) {
+            if let resolved = URL(string: trimmed, relativeTo: baseURLObj)?.absoluteURL {
+                return resolved.absoluteString
+            }
+            if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let resolved = URL(string: encoded, relativeTo: baseURLObj)?.absoluteURL {
+                return resolved.absoluteString
+            }
+        }
+        return trimmed
+    }
+
+    static func convertGitHubBlobToRaw(_ rawUrl: String) -> String? {
+        guard let url = URL(string: rawUrl),
+              let host = url.host?.lowercased(),
+              host == "github.com" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 5, parts[2] == "blob" else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        let ref = parts[3]
+        let filePath = parts[4...].joined(separator: "/")
+        return "https://raw.githubusercontent.com/\(owner)/\(repo)/\(ref)/\(filePath)"
+    }
+
+    static func lfsMediaUrl(for rawUrl: String) -> String? {
+        guard let url = URL(string: rawUrl),
+              url.host?.lowercased() == "raw.githubusercontent.com" else { return nil }
+        let trimmedPath = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
+        let parts = trimmedPath.split(separator: "/").map(String.init)
+        guard parts.count >= 4 else { return nil }
+        return "https://media.githubusercontent.com/media/\(parts.joined(separator: "/"))"
+    }
+
+    static func jsdelivrMirrorUrl(for rawUrl: String) -> String? {
+        guard let url = URL(string: rawUrl),
+              url.host?.lowercased() == "raw.githubusercontent.com" else { return nil }
+        let trimmedPath = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
+        let parts = trimmedPath.split(separator: "/").map(String.init)
+        guard parts.count >= 4 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        let ref = parts[2]
+        let filePath = parts[3...].joined(separator: "/")
+        return "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(filePath)"
+    }
+
+    /// 兼容标准 PK 头及带前置字节的 ZIP（扫描尾部 EOCD `0x06054b50`，对齐原版 Coda `PluginArchive`）。
+    static func looksLikeZipArchive(_ data: Data) -> Bool {
+        guard data.count >= 22 else { return false }
+        let bytes = [UInt8](data)
+        if bytes[0] == 0x50 && bytes[1] == 0x4B {
+            let b2 = bytes[2], b3 = bytes[3]
+            if (b2 == 0x03 && b3 == 0x04) || (b2 == 0x05 && b3 == 0x06) || (b2 == 0x07 && b3 == 0x08) {
+                return true
+            }
+        }
+        let minOffset = max(0, bytes.count - 22 - 65_535)
+        var i = bytes.count - 22
+        while i >= minOffset {
+            if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    static func parsePluginIndex(_ rawJson: String, baseUrl: String? = nil) -> [PluginSourceIndexItem] {
         guard let data = rawJson.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) else {
             return []
@@ -117,20 +203,41 @@ enum PluginManifestValidator {
         if let list = parsed as? [[String: Any]] {
             arr = list
         } else if let obj = parsed as? [String: Any] {
-            arr = (obj["plugins"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]]) ?? []
+            if let list = (obj["plugins"] as? [[String: Any]])
+                ?? (obj["items"] as? [[String: Any]])
+                ?? (obj["list"] as? [[String: Any]])
+                ?? (obj["sources"] as? [[String: Any]])
+                ?? (obj["data"] as? [[String: Any]]) {
+                arr = list
+            } else if let nested = obj["data"] as? [String: Any] {
+                arr = (nested["plugins"] as? [[String: Any]]) ?? (nested["items"] as? [[String: Any]]) ?? []
+            } else {
+                arr = []
+            }
         } else {
             return []
         }
         return arr.compactMap { item in
-            let url = ((item["url"] as? String) ?? (item["downloadUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !url.isEmpty else { return nil }
+            let rawUrl = (
+                (item["url"] as? String)
+                    ?? (item["downloadUrl"] as? String)
+                    ?? (item["download_url"] as? String)
+                    ?? (item["packageUrl"] as? String)
+                    ?? (item["package"] as? String)
+                    ?? (item["file"] as? String)
+                    ?? (item["src"] as? String)
+                    ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawUrl.isEmpty else { return nil }
+            let resolved = resolveUrl(rawUrl, relativeTo: baseUrl)
+            guard !resolved.isEmpty else { return nil }
             let id = (item["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = optLocalizedText(item["name"], fallback: id.isEmpty ? url : id)
+            let name = optLocalizedText(item["name"], fallback: id.isEmpty ? resolved : id)
             return PluginSourceIndexItem(
-                id: id.isEmpty ? url : id,
+                id: id.isEmpty ? resolved : id,
                 name: name,
                 version: item["version"] as? String ?? "",
-                url: url,
+                url: resolved,
                 description: optLocalizedText(item["description"], fallback: "")
             )
         }
