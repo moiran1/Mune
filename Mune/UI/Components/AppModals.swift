@@ -582,81 +582,521 @@ struct DislikedSongsModal: View {
     }
 }
 
-/// 交互式换源弹窗
+/// 1:1 对齐鸿蒙 `SourceSwitcherSheet.ets` 的交互式换源弹窗：
+/// - 顶部横向平台标签栏（智能推荐 / 各可用平台检索状态 / 自定义音源就绪数）
+/// - 打开立即并发检索（并发度 3）并增量回填「智能推荐」
+/// - 支持跨平台 LX 联动（Apple Music 等非 LX 平台曲目也可通过匹配 ID 一键切换 LX 完整源）
+/// - 候选卡片展示 44x44 封面、副标题、彩色状态胶囊、音质标识与时长
+/// - 原子切源：成功接续进度关闭；失败原曲不断音并原地标红原因
 struct SourceSwitcherModal: View {
+    let app: AppRuntime
     let player: PlayerController
     let onDismiss: () -> Void
 
-    @State private var loading = true
-    @State private var candidates: [AudioCandidate] = []
+    private static let tabSmartId = "__smart__"
+    private static let tabLxId = "__lx__"
+    private static let maxConcurrency = 3
+
+    private struct SwitchTabItem: Identifiable, Hashable {
+        let id: String
+        let label: String
+    }
+
+    @State private var tabs: [SwitchTabItem] = []
+    @State private var selectedTab: String = "__smart__"
+    @State private var byPlatform: [String: [AudioCandidate]] = [:]
+    @State private var platformFetchState: [String: String] = [:] // loading | done | error
+    @State private var platformFetchErrors: [String: String] = [:]
+    @State private var failedReasons: [String: String] = [:]
+    @State private var directCandidates: [AudioCandidate] = []
+    @State private var lxCandidates: [AudioCandidate] = []
+    @State private var platformOrder: [String] = []
+    @State private var loading = false
     @State private var switchingId: String? = nil
+    @State private var generation = 0
     @Environment(\.munePalette) private var palette
 
+    private var currentSong: Song? { player.ui.currentSong }
+
+    private var eligiblePlatforms: [ScriptPlatform] {
+        app.pluginManager.activePlatforms.filter {
+            $0.canAudio() && ($0.isForeignSongSource() || $0.canSearch())
+        }
+    }
+
+    private var lxRuntimes: [LxRuntime] {
+        app.pluginManager.activeLxRuntimes()
+    }
+
+    private var visibleItems: [AudioCandidate] {
+        if selectedTab == Self.tabSmartId {
+            return SourceSwitcher.buildSmartRecommendations(
+                byPlatform: byPlatform,
+                directCandidates: directCandidates,
+                platformOrder: platformOrder,
+                maxPerPlatform: 4,
+                tierResolver: { c in resolveReadinessTier(for: c) }
+            )
+        }
+        if selectedTab == Self.tabLxId {
+            return lxCandidates
+        }
+        return byPlatform[selectedTab] ?? []
+    }
+
     var body: some View {
-        MuneCenteredModal(title: "切换播放音源", onDismiss: onDismiss) {
-            if loading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在搜索全平台可用音源…")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textSecondary)
+        ZStack {
+            palette.modalScrim
+                .ignoresSafeArea()
+                .onTapGesture(perform: onDismiss)
+
+            VStack(spacing: 12) {
+                // 标题栏
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("切换歌曲平台")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(palette.textPrimary)
+                        if let song = currentSong {
+                            let curSrc = player.ui.activeSourceLabel.isEmpty
+                                ? PlatformBrandHelper.displayName(for: song.provider)
+                                : player.ui.activeSourceLabel
+                            Text("\(song.title) · \(song.artistText)（当前：\(curSrc)）")
+                                .font(.caption)
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(36)
-            } else if candidates.isEmpty {
-                Text("未找到其他可用候选源")
-                    .foregroundStyle(palette.textSecondary)
-                    .padding(36)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(candidates) { c in
+
+                // 横向平台标签栏
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tabs) { tab in
+                            let active = selectedTab == tab.id
+                            let isErr = platformFetchState[tab.id] == "error"
                             Button {
-                                switchingId = c.id
-                                Task {
-                                    let ok = await player.switchToCandidate(c)
-                                    await MainActor.run {
-                                        switchingId = nil
-                                        if ok { onDismiss() }
-                                    }
-                                }
+                                selectedTab = tab.id
                             } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Text(c.sourceLabel)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(palette.textPrimary)
-                                            Text("匹配 \(c.matchScore)%")
-                                                .font(.caption2.bold())
-                                                .foregroundStyle(c.matchScore >= 90 ? palette.success : palette.accent)
-                                        }
-                                        Text("\(c.song.title) · \(c.song.artistText)")
-                                            .font(.caption)
-                                            .foregroundStyle(palette.textSecondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if switchingId == c.id {
-                                        ProgressView().scaleEffect(0.8)
-                                    } else {
-                                        Image(systemName: "arrow.triangle.swap")
-                                            .foregroundStyle(palette.accent)
-                                    }
-                                }
-                                .padding(12)
-                                .background(RoundedRectangle(cornerRadius: 12).fill(palette.surfaceElevated))
+                                Text(tabDisplayLabel(tab))
+                                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? .white : (isErr ? palette.warning : palette.textSecondary))
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule().fill(active ? palette.accent : palette.surfaceElevated)
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(16)
                 }
-                .frame(maxHeight: 380)
+                .frame(height: 34)
+
+                // 候选列表主体
+                let items = visibleItems
+                if items.isEmpty {
+                    VStack(spacing: 12) {
+                        if loading {
+                            ProgressView()
+                            Text("正在并发检索各平台可用音源…")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textSecondary)
+                        } else {
+                            let err = platformFetchErrors[selectedTab]
+                            Text(err.map { "检索失败：\($0)" } ?? "未找到匹配的候选音源")
+                                .font(.subheadline)
+                                .foregroundStyle(err != nil ? palette.warning : palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                            Button("重新搜索") {
+                                initTabsAndLoad()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(items) { item in
+                                candidateCard(item)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                if loading && !items.isEmpty {
+                    Text("正在继续检索更多平台…")
+                        .font(.caption2)
+                        .foregroundStyle(palette.textTertiary)
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .padding(16)
+            .frame(maxWidth: 520)
+            .frame(height: 520)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(palette.modalBg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(palette.cardStroke, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 28, y: 10)
+            .padding(16)
         }
-        .task {
-            candidates = await player.findCandidatesForCurrent()
+        .onAppear {
+            initTabsAndLoad()
+        }
+    }
+
+    private func candidateCard(_ item: AudioCandidate) -> some View {
+        let failedReason = failedReasons[item.id]
+        let isSwitching = switchingId == item.id
+        let status = candidateStatus(item, failedReason: failedReason)
+
+        return Button {
+            guard switchingId == nil else { return }
+            handleSelect(item)
+        } label: {
+            HStack(spacing: 10) {
+                MuneArtwork(urlString: item.song.coverUrl, size: 44, cornerRadius: 8)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.kind == .lxSource ? item.sourceLabel : item.song.title)
+                        .font(.system(size: 14, weight: item.isCurrentPlaying ? .bold : .medium))
+                        .foregroundStyle(item.isCurrentPlaying ? palette.accent : palette.textPrimary)
+                        .lineLimit(1)
+
+                    Text(candidateSubtitle(item))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+
+                    Text(status.text)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(status.fg)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(status.bg))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text(item.badgeText)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color(hex: 0x64C7FF))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color(hex: 0x1B3444)))
+                        if !item.qualityHint.isEmpty {
+                            Text(item.qualityHint)
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
+                    if isSwitching {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        Text(item.durationMs > 0 ? TimeFormatHelper.formatMs(item.durationMs) : "--:--")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(item.isCurrentPlaying ? palette.accent : palette.textTertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(item.isCurrentPlaying ? palette.accentSoft : palette.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(
+                        failedReason != nil ? palette.danger.opacity(0.65)
+                            : (item.isCurrentPlaying ? palette.accent.opacity(0.7) : palette.cardStroke),
+                        lineWidth: 0.9
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func candidateSubtitle(_ item: AudioCandidate) -> String {
+        if item.kind == .foreignPlatform {
+            return "\(item.song.artistText) · 外源直解聚合"
+        }
+        if item.kind == .lxSource {
+            if let backing = item.backingSong {
+                return "通过 \(PlatformBrandHelper.shortName(for: backing.provider)) 同曲驱动 · 洛雪自定义音源"
+            }
+            return "洛雪自定义音源脚本"
+        }
+        let alb = item.song.album?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return alb.isEmpty ? item.song.artistText : "\(item.song.artistText) · \(alb)"
+    }
+
+    private func tabDisplayLabel(_ tab: SwitchTabItem) -> String {
+        if tab.id == Self.tabSmartId {
+            return loading ? "\(tab.label)…" : "\(tab.label) (\(visibleItems.count))"
+        }
+        if tab.id == Self.tabLxId {
+            let ready = lxCandidates.filter { cand in
+                lxRuntimes.first(where: { $0.id == cand.sourceId })?.isReady == true
+            }.count
+            return "\(tab.label) (\(ready)/\(lxCandidates.count))"
+        }
+        switch platformFetchState[tab.id] {
+        case "loading": return "\(tab.label)…"
+        case "error": return "\(tab.label) (!)"
+        case "done": return "\(tab.label) (\(byPlatform[tab.id]?.count ?? 0))"
+        default: return tab.label
+        }
+    }
+
+    private func candidateStatus(_ item: AudioCandidate, failedReason: String?) -> (text: String, fg: Color, bg: Color) {
+        if let reason = failedReason {
+            let short = reason.count > 22 ? String(reason.prefix(22)) + "…" : reason
+            return ("不可用 · \(short)", palette.danger, palette.danger.opacity(0.16))
+        }
+        if item.isCurrentPlaying {
+            return ("当前播放", palette.accent, palette.accentSoft)
+        }
+        if item.kind == .foreignPlatform {
+            return ("外源 · 就绪", palette.success, palette.success.opacity(0.16))
+        }
+        if item.kind == .lxSource {
+            let ready = lxRuntimes.first(where: { $0.id == item.sourceId })?.isReady == true
+            return ready
+                ? ("LX · 就绪", palette.success, palette.success.opacity(0.16))
+                : ("LX · 异常", palette.warning, palette.warning.opacity(0.16))
+        }
+        let plat = app.pluginManager.platform(for: item.sourceId)
+        let hasAuth = plat?.canLogin() == true
+        let loggedIn = app.accounts.contains { $0.provider == item.sourceId }
+        if hasAuth {
+            return loggedIn
+                ? ("已登录", palette.success, palette.success.opacity(0.16))
+                : ("未登录", palette.textSecondary, palette.surface)
+        }
+        return plat != nil
+            ? ("就绪", Color(hex: 0x64C7FF), Color(hex: 0x1B3444))
+            : ("未运行", palette.warning, palette.warning.opacity(0.16))
+    }
+
+    private func resolveReadinessTier(for item: AudioCandidate) -> Int {
+        let failed = failedReasons[item.id] != nil
+        if item.kind == .lxSource {
+            let ready = lxRuntimes.first(where: { $0.id == item.sourceId })?.isReady == true
+            return SourceSwitcher.computeCandidateReadinessTier(
+                kind: .lxSource,
+                isCurrentPlaying: item.isCurrentPlaying,
+                isFailed: failed,
+                isActive: ready,
+                hasAuth: false,
+                loggedIn: false
+            )
+        }
+        let plat = app.pluginManager.platform(for: item.sourceId)
+        let hasAuth = plat?.canLogin() == true
+        let loggedIn = app.accounts.contains { $0.provider == item.sourceId }
+        return SourceSwitcher.computeCandidateReadinessTier(
+            kind: item.kind,
+            isCurrentPlaying: item.isCurrentPlaying,
+            isFailed: failed,
+            isActive: plat != nil,
+            hasAuth: hasAuth,
+            loggedIn: loggedIn
+        )
+    }
+
+    private func initTabsAndLoad() {
+        guard let song = currentSong else { return }
+        generation += 1
+        let gen = generation
+        byPlatform = [:]
+        platformFetchState = [:]
+        platformFetchErrors = [:]
+        failedReasons = [:]
+        directCandidates = []
+        lxCandidates = []
+
+        let platforms = eligiblePlatforms
+        platformOrder = platforms.map(\.sourceId)
+        var builtTabs: [SwitchTabItem] = [SwitchTabItem(id: Self.tabSmartId, label: "智能推荐")]
+        for plat in platforms {
+            builtTabs.append(SwitchTabItem(id: plat.sourceId, label: PlatformBrandHelper.shortName(for: plat.sourceId)))
+        }
+
+        // 先构建原平台直连 LX 候选
+        let directLx = SourceSwitcher.buildLxCandidates(
+            reference: song,
+            lxRuntimes: lxRuntimes,
+            desiredQuality: player.ui.desiredQuality,
+            activeSourceLabel: player.ui.activeSourceLabel
+        )
+        lxCandidates = directLx
+        directCandidates = directLx
+        if !lxRuntimes.isEmpty {
+            builtTabs.append(SwitchTabItem(id: Self.tabLxId, label: "自定义音源"))
+        }
+
+        tabs = builtTabs
+        selectedTab = Self.tabSmartId
+
+        guard !platforms.isEmpty else {
             loading = false
+            return
+        }
+        loading = true
+
+        Task {
+            let query = "\(song.title) \(song.artists.first?.name ?? "")".trimmingCharacters(in: .whitespaces)
+            let qTag = SourceSwitcher.shortQualityTag(player.ui.desiredQuality)
+            let desiredQ = player.ui.desiredQuality
+            let activeLabel = player.ui.activeSourceLabel
+
+            // 限制并发度为 3，边返回边增量回填
+            var idx = 0
+            while idx < platforms.count {
+                let end = min(platforms.count, idx + Self.maxConcurrency)
+                let slice = Array(platforms[idx..<end])
+                idx = end
+
+                for p in slice {
+                    platformFetchState[p.sourceId] = "loading"
+                }
+
+                await withTaskGroup(of: (String, [AudioCandidate], String?).self) { group in
+                    for plat in slice {
+                        group.addTask {
+                            if plat.isForeignSongSource() {
+                                let cand = AudioCandidate(
+                                    id: "foreign:\(plat.sourceId)",
+                                    kind: .foreignPlatform,
+                                    sourceId: plat.sourceId,
+                                    sourceLabel: plat.displayName,
+                                    isLx: false,
+                                    song: song,
+                                    quality: desiredQ,
+                                    matchScore: 140,
+                                    badgeText: PlatformBrandHelper.shortName(for: plat.sourceId),
+                                    qualityHint: "外源聚合",
+                                    durationMs: song.durationMs,
+                                    isCurrentPlaying: activeLabel.contains(plat.displayName)
+                                )
+                                return (plat.sourceId, [cand], nil)
+                            }
+                            let hits = (await SourceSwitcher.withOptionalTimeout(6.0) {
+                                await plat.searchSongs(query, limit: 8)
+                            }) ?? []
+                            var list: [AudioCandidate] = []
+                            var hasSelf = false
+                            for hit in hits {
+                                if plat.sourceId == song.provider && hit.id == song.id {
+                                    hasSelf = true
+                                }
+                                let active = activeLabel.contains(plat.displayName) && hit.id == song.id
+                                let sc = SourceSwitcher.scoreCandidateMatch(reference: song, candidate: hit)
+                                list.append(AudioCandidate(
+                                    id: "ps:\(plat.sourceId):\(hit.id)",
+                                    kind: .platformSong,
+                                    sourceId: plat.sourceId,
+                                    sourceLabel: plat.displayName,
+                                    isLx: false,
+                                    song: hit,
+                                    quality: desiredQ,
+                                    matchScore: sc,
+                                    badgeText: PlatformBrandHelper.shortName(for: plat.sourceId),
+                                    qualityHint: qTag,
+                                    durationMs: hit.durationMs,
+                                    isCurrentPlaying: active
+                                ))
+                            }
+                            if plat.sourceId == song.provider && !hasSelf {
+                                list.append(AudioCandidate(
+                                    id: "ps:\(plat.sourceId):\(song.id)",
+                                    kind: .platformSong,
+                                    sourceId: plat.sourceId,
+                                    sourceLabel: plat.displayName,
+                                    isLx: false,
+                                    song: song,
+                                    quality: desiredQ,
+                                    matchScore: SourceSwitcher.scoreCandidateMatch(reference: song, candidate: song),
+                                    badgeText: PlatformBrandHelper.shortName(for: plat.sourceId),
+                                    qualityHint: qTag,
+                                    durationMs: song.durationMs,
+                                    isCurrentPlaying: activeLabel.contains(plat.displayName)
+                                ))
+                            }
+                            list.sort { a, b in
+                                if a.isCurrentPlaying != b.isCurrentPlaying { return a.isCurrentPlaying }
+                                return a.matchScore > b.matchScore
+                            }
+                            return (plat.sourceId, list, nil)
+                        }
+                    }
+                    for await (sid, items, err) in group {
+                        guard gen == generation else { return }
+                        byPlatform[sid] = items
+                        if let err = err {
+                            platformFetchState[sid] = "error"
+                            platformFetchErrors[sid] = err
+                        } else {
+                            platformFetchState[sid] = "done"
+                            // 跨平台匹配缓存 + 若该平台高分匹配成功且 LX 支持，动态补充跨平台 LX 候选
+                            if let top = items.first, top.kind == .platformSong, top.matchScore >= 85, top.song.provider != song.provider {
+                                player.putCachedMatch(sourceId: sid, songKey: song.stableKey, matched: top.song)
+                                let crossLx = SourceSwitcher.buildLxCandidates(
+                                    reference: song,
+                                    lxRuntimes: lxRuntimes,
+                                    desiredQuality: desiredQ,
+                                    activeSourceLabel: activeLabel,
+                                    backingSong: top.song
+                                )
+                                for c in crossLx where !lxCandidates.contains(where: { $0.id == c.id }) {
+                                    lxCandidates.append(c)
+                                    directCandidates.append(c)
+                                }
+                            }
+                            for c in items where c.kind == .foreignPlatform && !directCandidates.contains(where: { $0.id == c.id }) {
+                                directCandidates.append(c)
+                            }
+                        }
+                    }
+                }
+            }
+            guard gen == generation else { return }
+            loading = false
+        }
+    }
+
+    private func handleSelect(_ item: AudioCandidate) {
+        switchingId = item.id
+        Task {
+            let res = await player.switchToCandidateDetailed(item)
+            await MainActor.run {
+                switchingId = nil
+                if res.ok {
+                    failedReasons.removeValue(forKey: item.id)
+                    app.showToast("已切换音源：\(item.sourceLabel)")
+                    onDismiss()
+                } else {
+                    failedReasons[item.id] = res.errorMessage ?? "解析失败"
+                    app.showToast("切换失败：\(res.errorMessage ?? "解析失败")")
+                }
+            }
         }
     }
 }

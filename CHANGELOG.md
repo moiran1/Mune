@@ -1,5 +1,20 @@
 # 更新日志
 
+## [v0.3.0] - 2026-12-26
+
+融合 iOS 原版 Coda (`Wow-CaiCai/Coda`)、鸿蒙版与安卓版三端经验，全面升级封面加载、全屏播放页视觉、音源匹配与流畅播控：
+
+### 问题修复
+- **消除全屏播放页上下黑边与露底**：将 `NowPlayingSheet` 提升至 `MainShellView` 最外层 `ZStack`，流光背景 `.ignoresSafeArea()` 铺满整块物理屏幕；顶部新增居中拖拽条（支持下拉关闭），歌词列表增加上下渐隐遮罩与发光当前行（`26pt bold`），贴近原版 Coda 沉浸观感。
+- **彻底修复网易云等平台封面加载失败**：新增纯 Swift `ImageURLNormalizer` 与两级缓存 `MuneImageCache`（内存 `NSCache` + 128MB 磁盘 LRU + 请求合并）。自动升级 HTTPS、按 Host 注入防盗链 `Referer`/`User-Agent`、逐字节保留网易云 `imageView` 查询参数中的 `=`（防 HTTP 400），并对 QQ 固定 `R` 档位 / 酷狗 `{size}` 精准改写；`ScriptPlatform` 兜底读取 `picUrl`/`coverImgUrl`/`al.picUrl` 等字段；`MuneArtwork`、流光背景与锁屏封面全面告别不稳定 `AsyncImage`。
+- **修复默认匹配到试听/受限/残缺音源**：新增 `AudioStreamValidator` 与轻量 `Range: bytes=0-41` 探测（3s 超时，不误杀超时或不支持 Range 的源），拦截 `freeTrialInfo`/试听 URL/短时长/低码率 `<96k`/小文件 `<450KB`/HTML 错误页；`AVPlayerItem.readyToPlay` 二次校验实际时长防隐瞒试听；`SourceSwitcher` 并行执行直连 LX 质量阶梯与 3 路并发跨平台搜索，并支持 Apple Music 等外源通过跨平台匹配 ID 驱动 LX 完整解链，仅在全源无完整版时才降级为试听兜底（且绝不写入 15 分钟缓存）。
+
+### 体验升级
+- **音源选择页 1:1 对齐鸿蒙版**：重写 `SourceSwitcherModal`，包含横向标签栏（`智能推荐` / 各平台检索状态与计数 / `自定义音源` 就绪数）、打开自动并发检索（并发度 3）并增量回填、跨平台 LX 联动、44x44 封面 + 彩色状态胶囊 + 音质标识 + 时长卡片；点击原子切源，失败原曲不断音并原地标红原因。
+- **三端融合流畅播放机制**：移植 iOS 原版 Coda `NeteaseCDNHost` 孪生域名容灾（`m7 ↔ m7c` / `m801 ↔ m801c`）与流式解析失败整文件下载兜底；设置 `preferredForwardBufferDuration = 12` 预缓冲并监听 `AVPlayerItemPlaybackStalled` 自动微卡顿恢复；增加 10 分钟跨平台同曲匹配缓存与 DJ/伴奏/Live/翻唱版本防误配惩罚。
+
+---
+
 ## [v0.2.0] - 2026-12-26
 
 集中修复真机首测反馈的 10 项问题，并进一步对齐鸿蒙版体验：

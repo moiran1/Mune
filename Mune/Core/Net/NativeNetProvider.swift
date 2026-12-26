@@ -184,4 +184,57 @@ final class NativeNetProvider: @unchecked Sendable {
         let (data, resp) = try await session.data(for: request)
         return (data, resp as? HTTPURLResponse)
     }
+
+    /// 轻量音频探测（Range: bytes=0-41，短超时）：仅对明确 403/404/410/5xx、HTML/JSON 错误页或确认过小的试听文件拦截；
+    /// 对超时、405 或不支持 Range 的服务器放行，避免误杀可用音源。
+    func probeAudioStream(
+        url: String,
+        headers: [String: String] = [:],
+        expectedDurationMs: Int64,
+        timeoutSec: TimeInterval = 3.0
+    ) async -> StreamValidationResult {
+        let cleanUrl = ContentDecryption.stripFragmentUrl(url)
+        guard let targetUrl = URL(string: cleanUrl),
+              let scheme = targetUrl.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return StreamValidationResult(isTrialOrIncomplete: true, reason: "音频链接格式无效")
+        }
+        var request = URLRequest(url: targetUrl)
+        request.timeoutInterval = timeoutSec
+        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+        var hasUA = false
+        for (k, v) in headers {
+            if k.lowercased() == "user-agent" { hasUA = true }
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        if !hasUA {
+            request.setValue(defaultBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { return .ok }
+            let totalBytes = AudioStreamValidator.parseTotalBytes(
+                contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+                contentLength: http.expectedContentLength > 0 ? http.expectedContentLength : nil,
+                statusCode: http.statusCode
+            )
+            let check = AudioStreamValidator.evaluateRemoteProbe(
+                statusCode: http.statusCode,
+                contentType: http.mimeType,
+                totalBytes: totalBytes,
+                expectedDurationMs: expectedDurationMs
+            )
+            if check.isTrialOrIncomplete {
+                return check
+            }
+            if (200...299).contains(http.statusCode) {
+                NeteaseCDNHost.markReachable(targetUrl)
+            }
+            return .ok
+        } catch {
+            // 超时或断流不直接误杀，交给后续播放器/CDN 容灾处理
+            return .ok
+        }
+    }
 }

@@ -827,8 +827,15 @@ struct DownloadedTrackRecord: Codable, Identifiable, Hashable, Sendable {
     var downloadedAt: Int64
 }
 
+enum AudioCandidateKind: String, Sendable, Hashable {
+    case platformSong
+    case foreignPlatform
+    case lxSource
+}
+
 struct AudioCandidate: Identifiable, Hashable, Sendable {
     var id: String
+    var kind: AudioCandidateKind
     var sourceId: String
     var sourceLabel: String
     var isLx: Bool
@@ -836,6 +843,47 @@ struct AudioCandidate: Identifiable, Hashable, Sendable {
     var quality: AudioQuality
     var matchScore: Int
     var urlHint: String?
+    var badgeText: String
+    var qualityHint: String
+    var durationMs: Int64
+    var isCurrentPlaying: Bool
+    var readinessTier: Int
+    /// 跨平台联动时，供 LX 自定义音源使用的目标平台曲目 ID 载体
+    var backingSong: Song?
+
+    init(
+        id: String,
+        kind: AudioCandidateKind? = nil,
+        sourceId: String,
+        sourceLabel: String,
+        isLx: Bool,
+        song: Song,
+        quality: AudioQuality,
+        matchScore: Int,
+        urlHint: String? = nil,
+        badgeText: String? = nil,
+        qualityHint: String = "",
+        durationMs: Int64? = nil,
+        isCurrentPlaying: Bool = false,
+        readinessTier: Int = 2,
+        backingSong: Song? = nil
+    ) {
+        self.id = id
+        self.kind = kind ?? (isLx ? .lxSource : .platformSong)
+        self.sourceId = sourceId
+        self.sourceLabel = sourceLabel
+        self.isLx = isLx
+        self.song = song
+        self.quality = quality
+        self.matchScore = matchScore
+        self.urlHint = urlHint
+        self.badgeText = badgeText ?? (isLx ? "LX 音源" : sourceLabel)
+        self.qualityHint = qualityHint
+        self.durationMs = durationMs ?? song.durationMs
+        self.isCurrentPlaying = isCurrentPlaying
+        self.readinessTier = readinessTier
+        self.backingSong = backingSong
+    }
 }
 
 struct BackupPayload: Codable, Sendable {

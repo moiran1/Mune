@@ -23,6 +23,7 @@ final class PlayerUIState {
     var desiredQuality: AudioQuality = .lossless
     var sourceMode: SourceSelectionMode = .auto
     var activeSourceLabel: String = ""
+    var activeIsTrial: Bool = false
     var errorMessage: String = ""
     var currentLyrics: LyricsData? = nil
     var lyricLines: [TimedLyricLine] = []
@@ -57,6 +58,7 @@ final class PlayerController {
     private var itemStatusObs: NSKeyValueObservation?
     private var itemEndObserver: NSObjectProtocol?
     private var itemFailObserver: NSObjectProtocol?
+    private var itemStallObserver: NSObjectProtocol?
     private var lyricTimer: Timer?
     private var sleepTimer: Timer?
     private var lyricClock = LyricClock()
@@ -70,6 +72,9 @@ final class PlayerController {
     private var lastWatchdogAdvanceAt = Date()
     private var itemStartedAt = Date()
     private var currentPlainStream: ResolvedAudioStream?
+    private var isManualSourcePick = false
+    private var wholeFileFallbackAttempted = false
+    private var cdnFailoverAttempted = false
     private var backgroundCacheScheduled = false
     private var trackedPlayCountSent = false
     private var accumulatedListenMs: Int64 = 0
@@ -355,25 +360,50 @@ final class PlayerController {
 
     // MARK: - Source Switching
 
-    func findCandidatesForCurrent() async -> [AudioCandidate] {
-        guard let song = ui.currentSong else { return [] }
-        return await sourceSwitcher.findCandidates(song: song, quality: ui.desiredQuality, pluginManager: pluginManager)
+    func switchToCandidate(_ candidate: AudioCandidate) async -> Bool {
+        let res = await switchToCandidateDetailed(candidate)
+        return res.ok
     }
 
-    func switchToCandidate(_ candidate: AudioCandidate) async -> Bool {
-        guard let stream = await sourceSwitcher.resolveSpecificCandidate(candidate, pluginManager: pluginManager) else {
-            onToast("该音源解析失败，已保持当前播放")
-            return false
+    func switchToCandidateDetailed(_ candidate: AudioCandidate) async -> (ok: Bool, errorMessage: String?) {
+        let result = await sourceSwitcher.resolveSpecificCandidate(candidate, pluginManager: pluginManager)
+        switch result {
+        case .failure(let err):
+            return (false, err.localizedDescription)
+        case .success(let stream):
+            let currentSongRef = ui.currentSong
+            let preservePos = currentSongRef.map {
+                SourceSwitcher.shouldPreservePositionOnSwitch(reference: $0, candidate: candidate.song)
+            } ?? false
+            let targetPos = preservePos ? progress.positionMs : 0
+            await MainActor.run {
+                self.loadGeneration += 1
+                let gen = self.loadGeneration
+                self.isManualSourcePick = true
+                self.wholeFileFallbackAttempted = false
+                self.cdnFailoverAttempted = false
+                self.ui.activeSourceLabel = stream.sourceLabel
+                self.ui.activeIsTrial = stream.isTrial
+                self.ui.status = .loading
+                if stream.isTrial {
+                    self.onToast("当前选中的音源为试听片段")
+                }
+                self.prepareAndPlay(stream: stream, song: currentSongRef ?? candidate.song, seekToMs: targetPos, autoPlay: true, generation: gen)
+            }
+            return (true, nil)
         }
-        let targetPos = abs(candidate.song.durationMs - (ui.currentSong?.durationMs ?? 0)) <= 15_000 ? progress.positionMs : 0
-        await MainActor.run {
-            self.loadGeneration += 1
-            let gen = self.loadGeneration
-            self.ui.activeSourceLabel = stream.sourceLabel
-            self.ui.status = .loading
-            self.prepareAndPlay(stream: stream, song: candidate.song, seekToMs: targetPos, autoPlay: true, generation: gen)
-        }
-        return true
+    }
+
+    func getCachedMatch(sourceId: String, songKey: String) -> Song? {
+        sourceSwitcher.getCachedMatch(sourceId: sourceId, songKey: songKey)
+    }
+
+    func putCachedMatch(sourceId: String, songKey: String, matched: Song) {
+        sourceSwitcher.putCachedMatch(sourceId: sourceId, songKey: songKey, matched: matched)
+    }
+
+    func invalidateStreamCache(for song: Song) {
+        sourceSwitcher.invalidateStream(songKey: song.stableKey, quality: ui.desiredQuality)
     }
 
     // MARK: - Sleep Timer
@@ -417,12 +447,16 @@ final class PlayerController {
         lastWatchdogAdvanceAt = Date()
         itemStartedAt = Date()
         currentPlainStream = nil
+        isManualSourcePick = false
+        wholeFileFallbackAttempted = false
+        cdnFailoverAttempted = false
         backgroundCacheScheduled = false
         currentArtwork = nil
 
         ui.status = .loading
         ui.errorMessage = ""
         ui.activeSourceLabel = ""
+        ui.activeIsTrial = false
         progress.positionMs = seekToMs
         progress.durationMs = song.durationMs
         progress.isBuffering = true
@@ -497,6 +531,10 @@ final class PlayerController {
             await MainActor.run {
                 guard self.loadGeneration == gen else { return }
                 self.ui.activeSourceLabel = stream.sourceLabel
+                self.ui.activeIsTrial = stream.isTrial
+                if stream.isTrial {
+                    self.onToast("暂无完整音源，当前为试听片段，可点击右上角换源")
+                }
                 self.prepareAndPlay(stream: stream, song: song, seekToMs: seekToMs, autoPlay: autoPlay, generation: gen)
                 self.endBgTask()
             }
@@ -531,10 +569,11 @@ final class PlayerController {
             return
         }
 
-        guard let url = URL(string: stream.url) else {
+        guard let rawUrl = URL(string: stream.url) else {
             handlePlaybackFailure(song: song, reason: "音频链接格式无效")
             return
         }
+        let url = NeteaseCDNHost.preferred(for: rawUrl)
 
         cleanupPlayerObservers()
         activeLoader?.invalidate()
@@ -547,7 +586,11 @@ final class PlayerController {
         }
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": reqHeaders])
         let item = AVPlayerItem(asset: asset)
-        self.currentPlainStream = stream
+        // 预缓冲 12 秒，兼顾秒起播与弱网防卡顿
+        item.preferredForwardBufferDuration = 12
+        var resolvedStream = stream
+        resolvedStream.url = url.absoluteString
+        self.currentPlainStream = resolvedStream
         self.backgroundCacheScheduled = false
 
         attachAndPlayItem(item, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
@@ -580,8 +623,27 @@ final class PlayerController {
                 switch observed.status {
                 case .readyToPlay:
                     let durSec = CMTimeGetSeconds(observed.duration)
+                    var actualDurMs: Int64 = 0
                     if durSec.isFinite && durSec > 0 {
-                        self.progress.durationMs = Int64(durSec * 1000)
+                        actualDurMs = Int64(durSec * 1000)
+                        self.progress.durationMs = actualDurMs
+                    }
+                    // 标记当前网易云 CDN 可用
+                    if let urlAsset = observed.asset as? AVURLAsset {
+                        NeteaseCDNHost.markReachable(urlAsset.url)
+                    }
+                    // 运行时试听片段二次拦截：若服务端隐瞒返回 30s/45s 试听，自动拉黑并切换完整源
+                    if !self.isManualSourcePick,
+                       self.currentPlainStream?.isTrial != true,
+                       AudioStreamValidator.evaluateActualDuration(actualDurationMs: actualDurMs, expectedDurationMs: song.durationMs) {
+                        self.onLog("warn", "[\(song.title)] 运行时检测到试听片段（\(actualDurMs / 1000)s/\(song.durationMs / 1000)s），切换完整源")
+                        self.onToast("检测到试听片段，正在切换完整音源…")
+                        if !self.ui.activeSourceLabel.isEmpty {
+                            self.currentTrackBlacklist.insert(self.ui.activeSourceLabel)
+                        }
+                        self.sourceSwitcher.invalidateStream(songKey: song.stableKey, quality: self.ui.desiredQuality)
+                        self.startTrack(song, seekToMs: 0, autoPlay: true)
+                        return
                     }
                     self.progress.isBuffering = false
                     if autoPlay && self.ui.status == .loading {
@@ -593,7 +655,53 @@ final class PlayerController {
                     }
                     self.updateNowPlayingInfo()
                 case .failed:
-                    let msg = observed.error?.localizedDescription ?? "音频加载失败"
+                    let err = observed.error
+                    // 1. 网易云 CDN 孪生域名容灾（m7 <-> m7c / m801 <-> m801c）
+                    if !self.cdnFailoverAttempted,
+                       let err = err,
+                       let urlAsset = observed.asset as? AVURLAsset,
+                       let twin = NeteaseCDNHost.failover(from: urlAsset.url, after: err),
+                       let stream = self.currentPlainStream {
+                        self.cdnFailoverAttempted = true
+                        var switched = stream
+                        switched.url = twin.absoluteString
+                        self.onLog("warn", "[\(song.title)] CDN 不可达，尝试孪生域名：\(twin.host ?? "")")
+                        self.prepareAndPlay(stream: switched, song: song, seekToMs: seekToMs, autoPlay: autoPlay, generation: self.loadGeneration)
+                        return
+                    }
+                    // 2. 流式解析失败时整文件下载到本地兜底（移植自 iOS 原版 Coda playsAsWholeFile）
+                    if !self.wholeFileFallbackAttempted,
+                       self.isWholeFileFallbackEligible(err),
+                       let stream = self.currentPlainStream {
+                        self.wholeFileFallbackAttempted = true
+                        let gen = self.loadGeneration
+                        self.onLog("warn", "[\(song.title)] 流式解析异常，尝试整文件缓存播放")
+                        let cacheKey = AudioCacheManager.shared.cacheKey(for: song.stableKey, quality: self.ui.desiredQuality.apiValue)
+                        Task { [weak self] in
+                            guard let self = self else { return }
+                            do {
+                                let (data, http) = try await NativeNetProvider.shared.downloadData(url: stream.url, headers: stream.headers, timeoutSec: 60)
+                                if let code = http?.statusCode, !(200...299).contains(code) {
+                                    throw HostCryptoError.cryptoFailure("HTTP \(code)")
+                                }
+                                guard data.count > 32_768 else {
+                                    throw HostCryptoError.cryptoFailure("音频文件过小")
+                                }
+                                let localUrl = try AudioCacheManager.shared.saveCachedAudio(data, forKey: cacheKey)
+                                await MainActor.run {
+                                    guard self.loadGeneration == gen else { return }
+                                    self.playLocalFile(localUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    guard self.loadGeneration == gen else { return }
+                                    self.handlePlaybackFailure(song: song, reason: err?.localizedDescription ?? error.localizedDescription)
+                                }
+                            }
+                        }
+                        return
+                    }
+                    let msg = err?.localizedDescription ?? "音频加载失败"
                     self.handlePlaybackFailure(song: song, reason: msg)
                 default:
                     break
@@ -607,6 +715,16 @@ final class PlayerController {
         itemFailObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
             let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断"
             self?.handlePlaybackFailure(song: song, reason: err)
+        }
+        itemStallObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.progress.isBuffering = true
+            let gen = self.loadGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self = self, self.loadGeneration == gen, self.ui.status == .playing else { return }
+                self.player?.play()
+                self.player?.rate = self.ui.playbackSpeed
+            }
         }
 
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 250, timescale: 1000), queue: .main) { [weak self] time in
@@ -930,11 +1048,10 @@ final class PlayerController {
     }
 
     private func fetchArtworkIfNeeded(for song: Song) {
-        guard let coverStr = song.coverUrl, let url = URL(string: coverStr) else { return }
+        guard let coverStr = song.coverUrl, !coverStr.isEmpty else { return }
         let key = song.stableKey
         Task { [weak self] in
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let image = UIImage(data: data) else { return }
+            guard let image = await MuneImageCache.shared.image(for: coverStr, targetPixelSize: 600) else { return }
             let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             await MainActor.run {
                 guard self?.ui.currentSong?.stableKey == key else { return }
@@ -942,6 +1059,13 @@ final class PlayerController {
                 self?.updateNowPlayingInfo()
             }
         }
+    }
+
+    private func isWholeFileFallbackEligible(_ error: Error?) -> Bool {
+        guard let err = error as NSError? else { return false }
+        if err.domain == NSURLErrorDomain { return false }
+        // AVFoundation 媒体解析 / 格式容器错误适合整文件下载后播放
+        return err.domain == AVFoundationErrorDomain || err.domain == "CoreMediaErrorDomain"
     }
 
     private func cleanupPlayerObservers() {
@@ -953,8 +1077,10 @@ final class PlayerController {
         timeObserver = nil
         if let end = itemEndObserver { NotificationCenter.default.removeObserver(end) }
         if let fail = itemFailObserver { NotificationCenter.default.removeObserver(fail) }
+        if let stall = itemStallObserver { NotificationCenter.default.removeObserver(stall) }
         itemEndObserver = nil
         itemFailObserver = nil
+        itemStallObserver = nil
     }
 
     private func beginBgTask() {

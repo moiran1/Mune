@@ -301,6 +301,61 @@ struct CoreTestRunner {
 
         check(PluginManager.stripBom("\u{FEFF}/** @name BOMTest */") == "/** @name BOMTest */", "PluginManager UTF-8 BOM 剥离")
 
+        // 8. v0.3.0 新增能力测试：封面归一化、网易云 CDN 孪生容灾、试听/残缺校验、鸿蒙同款换源排序
+        let wyRaw = "http://p2.music.126.net/abc/123.jpg?imageView&thumbnail=300y300"
+        let wyFallbacks = ImageURLNormalizer.fallbackURLs(for: wyRaw, targetPixelSize: 500)
+        check(wyFallbacks.count >= 3, "ImageURLNormalizer 网易云多候选回退")
+        check(wyFallbacks[0].scheme == "https" && wyFallbacks[0].absoluteString.contains("param=500y500") && wyFallbacks[0].absoluteString.contains("thumbnail=300y300"), "ImageURLNormalizer 网易云 HTTPS 升级且保留 imageView 原参数不转义")
+        check(ImageURLNormalizer.headers(for: wyFallbacks[0])["Referer"] == "https://music.163.com/", "ImageURLNormalizer 网易云防盗链 Referer")
+        let qqRaw = "http://y.gtimg.cn/music/photo_new/T002M000001abc.jpg"
+        let qqUrl = ImageURLNormalizer.primaryURL(for: qqRaw, targetPixelSize: 240)
+        check(qqUrl?.absoluteString.contains("T002R300x300M000") == true && qqUrl?.absoluteString.contains("param=") == false, "ImageURLNormalizer QQ 固定 R 档位且不追加 param=")
+        let kgRaw = "http://imge.kugou.com/stdmusic/{size}/20240101/test.jpg"
+        check(ImageURLNormalizer.primaryURL(for: kgRaw, targetPixelSize: 400)?.absoluteString.contains("/stdmusic/400/") == true, "ImageURLNormalizer 酷狗 {size} 替换")
+        check(ImageURLNormalizer.referer(forHost: "y.qq.com") == "https://y.qq.com/" && ImageURLNormalizer.referer(forHost: "imge.kugou.com") == "https://www.kugou.com/", "ImageURLNormalizer QQ/酷狗 Referer")
+
+        NeteaseCDNHost.reset()
+        let m7 = URL(string: "https://m7.music.126.net/2026/song.mp3")!
+        let m7c = NeteaseCDNHost.alternate(for: m7)
+        check(m7c?.host == "m7c.music.126.net", "NeteaseCDNHost m7 -> m7c")
+        check(NeteaseCDNHost.alternate(for: m7c!)?.host == "m7.music.126.net", "NeteaseCDNHost m7c -> m7")
+        check(NeteaseCDNHost.alternate(for: URL(string: "https://m801.music.126.net/test.flac")!)?.host == "m801c.music.126.net", "NeteaseCDNHost m801 -> m801c")
+        check(NeteaseCDNHost.alternate(for: URL(string: "https://example.com/song.mp3")!) == nil, "NeteaseCDNHost 非网易域名忽略")
+        let dnsErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        check(NeteaseCDNHost.failover(from: m7, after: dnsErr, now: 100)?.host == "m7c.music.126.net", "NeteaseCDNHost DNS 不可达切换孪生")
+        check(NeteaseCDNHost.preferred(for: m7, now: 120).host == "m7c.music.126.net", "NeteaseCDNHost TTL 内优先使用孪生域名")
+        NeteaseCDNHost.markReachable(m7, now: 130)
+        check(NeteaseCDNHost.preferred(for: m7, now: 140).host == "m7.music.126.net", "NeteaseCDNHost 恢复可达后切回原域名")
+        NeteaseCDNHost.reset()
+
+        check(AudioStreamValidator.evaluateMetadata(url: "https://example.com/a.mp3", isTrialFlag: true, durationMs: 240_000, bitrate: 320_000, sizeBytes: 5_000_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 显式试听标记拦截")
+        check(AudioStreamValidator.evaluateMetadata(url: "https://example.com/trial/a.mp3", isTrialFlag: false, durationMs: 240_000, bitrate: 320_000, sizeBytes: 5_000_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 试听 URL 拦截")
+        check(AudioStreamValidator.evaluateMetadata(url: "https://example.com/a.mp3", isTrialFlag: false, durationMs: 30_000, bitrate: 128_000, sizeBytes: 480_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 30s 短时长试听拦截")
+        check(AudioStreamValidator.evaluateMetadata(url: "https://example.com/a.mp3", isTrialFlag: false, durationMs: 240_000, bitrate: 64_000, sizeBytes: 1_900_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 低码率拦截")
+        check(AudioStreamValidator.evaluateMetadata(url: "https://example.com/a.mp3", isTrialFlag: false, durationMs: 240_000, bitrate: 320_000, sizeBytes: 250_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 小文件拦截")
+        check(!AudioStreamValidator.evaluateMetadata(url: "https://example.com/a.flac", isTrialFlag: false, durationMs: 240_000, bitrate: 900_000, sizeBytes: 25_000_000, expectedDurationMs: 240_000).isTrialOrIncomplete, "AudioStreamValidator 完整无损放行")
+        check(AudioStreamValidator.evaluateActualDuration(actualDurationMs: 30_000, expectedDurationMs: 210_000), "AudioStreamValidator 运行时 30s 隐瞒试听拦截")
+        check(!AudioStreamValidator.evaluateActualDuration(actualDurationMs: 205_000, expectedDurationMs: 210_000), "AudioStreamValidator 运行时完整时长放行")
+        check(AudioStreamValidator.evaluateRemoteProbe(statusCode: 200, contentType: "text/html", totalBytes: 1024, expectedDurationMs: 200_000).isTrialOrIncomplete, "AudioStreamValidator HTML 错误页拒绝")
+        check(AudioStreamValidator.evaluateRemoteProbe(statusCode: 403, contentType: "audio/mpeg", totalBytes: 5_000_000, expectedDurationMs: 200_000).isTrialOrIncomplete, "AudioStreamValidator HTTP 403 拒绝")
+        check(AudioStreamValidator.qualityFallbackChainForLx(.lossless) == ["flac", "320k", "128k"], "AudioStreamValidator LX 音质降档链")
+        check(AudioStreamValidator.isVersionMismatch(originalTitle: "晴天", candidateTitle: "晴天 (DJ版)"), "AudioStreamValidator DJ 版本防误配")
+        check(!AudioStreamValidator.isVersionMismatch(originalTitle: "晴天 (Live)", candidateTitle: "晴天 (Live)"), "AudioStreamValidator 原曲自带 Live 不误杀")
+
+        let origTrack = Song(id: "o1", provider: "netease", title: "晴天", artists: [ArtistCredit(name: "周杰伦")], durationMs: 269_000)
+        let djTrack = Song(id: "d1", provider: "qq", title: "晴天 (DJ Remix)", artists: [ArtistCredit(name: "周杰伦")], durationMs: 269_000)
+        let goodTrack = Song(id: "g1", provider: "qq", title: "晴天", artists: [ArtistCredit(name: "周杰伦")], durationMs: 269_500)
+        check(SourceSwitcher.scoreCandidateMatch(reference: origTrack, candidate: goodTrack) > SourceSwitcher.scoreCandidateMatch(reference: origTrack, candidate: djTrack), "SourceSwitcher 正版高于 DJ 翻唱")
+        check(SourceSwitcher.computeCandidateReadinessTier(kind: .platformSong, isCurrentPlaying: true, isFailed: false, isActive: true, hasAuth: true, loggedIn: true) == 3, "就绪度层级：当前播放=3")
+        check(SourceSwitcher.computeCandidateReadinessTier(kind: .lxSource, isCurrentPlaying: false, isFailed: false, isActive: true, hasAuth: false, loggedIn: false) == 2, "就绪度层级：LX就绪=2")
+        check(SourceSwitcher.computeCandidateReadinessTier(kind: .platformSong, isCurrentPlaying: false, isFailed: false, isActive: true, hasAuth: true, loggedIn: false) == 1, "就绪度层级：未登录=1")
+        check(SourceSwitcher.computeCandidateReadinessTier(kind: .platformSong, isCurrentPlaying: true, isFailed: true, isActive: true, hasAuth: true, loggedIn: true) == 0, "就绪度层级：失败=0")
+        check(SourceSwitcher.shouldPreservePositionOnSwitch(reference: origTrack, candidate: goodTrack), "切源同曲接续进度判定")
+        let candA = AudioCandidate(id: "a", kind: .platformSong, sourceId: "qq", sourceLabel: "QQ", isLx: false, song: goodTrack, quality: .lossless, matchScore: 185, isCurrentPlaying: false, readinessTier: 1)
+        let candB = AudioCandidate(id: "b", kind: .lxSource, sourceId: "lx1", sourceLabel: "LX", isLx: true, song: origTrack, quality: .lossless, matchScore: 138, isCurrentPlaying: false, readinessTier: 2)
+        let smart = SourceSwitcher.buildSmartRecommendations(byPlatform: ["qq": [candA]], directCandidates: [candB], platformOrder: ["qq"])
+        check(smart.map(\.id) == ["b", "a"], "SourceSwitcher 智能推荐按就绪度优先排序")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

@@ -4,6 +4,7 @@ struct MainShellView: View {
     let app: AppRuntime
 
     @Environment(\.colorScheme) private var systemScheme
+    @State private var shellWidth: CGFloat = UIScreen.main.bounds.width
 
     var body: some View {
         let palette = MuneTheme.palette(
@@ -11,151 +12,163 @@ struct MainShellView: View {
             followSystem: app.followSystemScheme,
             systemScheme: systemScheme
         )
+        let isWideShell = shellWidth >= NavShellLayout.wideBreakpoint
 
-        GeometryReader { geo in
-            let atTopLevel = app.detailStack.isEmpty
-            let layout = NavShellLayout.compute(
-                width: geo.size.width,
-                layoutPref: app.navLayoutMode,
-                atTopLevel: atTopLevel,
-                hasCurrentSong: app.player.ui.currentSong != nil
-            )
+        ZStack {
+            GeometryReader { geo in
+                let atTopLevel = app.detailStack.isEmpty
+                let layout = NavShellLayout.compute(
+                    width: geo.size.width,
+                    layoutPref: app.navLayoutMode,
+                    atTopLevel: atTopLevel,
+                    hasCurrentSong: app.player.ui.currentSong != nil
+                )
 
-            ZStack(alignment: .bottom) {
-                // 底层常驻主壳 zIndex(0)
-                HStack(spacing: 0) {
-                    if layout.useSidebar {
-                        sidebarView(palette: palette)
-                            .frame(width: 210)
-                            .background(palette.surface)
-                            .overlay(alignment: .trailing) {
-                                Rectangle().fill(palette.cardStroke).frame(width: 0.8)
-                            }
-                    }
-
-                    ZStack {
-                        // 保活一级页面容器，避免切换时丢失滚动状态
-                        tabHostView(isWide: layout.isWideScreen, bottomPadding: layout.contentBottomPadding)
-                            .zIndex(0)
-
-                        // 详情页不透明整页叠层 zIndex(2)
-                        if let top = app.detailStack.last {
-                            DetailView(
-                                target: top,
-                                app: app,
-                                isWide: layout.isWideScreen,
-                                bottomPadding: layout.contentBottomPadding,
-                                onBack: {
-                                    withAnimation(app.animationsEnabled ? .easeOut(duration: 0.22) : nil) {
-                                        app.popDetail()
-                                    }
+                ZStack(alignment: .bottom) {
+                    // 底层常驻主壳 zIndex(0)
+                    HStack(spacing: 0) {
+                        if layout.useSidebar {
+                            sidebarView(palette: palette)
+                                .frame(width: 210)
+                                .background(palette.surface)
+                                .overlay(alignment: .trailing) {
+                                    Rectangle().fill(palette.cardStroke).frame(width: 0.8)
                                 }
-                            )
-                            .transition(.move(edge: .trailing))
-                            .zIndex(2)
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .zIndex(0)
 
-                // 宽屏悬浮双胶囊底栏
-                if layout.useFloatingDock {
-                    HStack(spacing: 12) {
-                        if layout.showNavCapsule {
-                            floatingNavCapsule(palette: palette)
+                        ZStack {
+                            // 保活一级页面容器，避免切换时丢失滚动状态
+                            tabHostView(isWide: layout.isWideScreen, bottomPadding: layout.contentBottomPadding)
+                                .zIndex(0)
+
+                            // 详情页不透明整页叠层 zIndex(2)
+                            if let top = app.detailStack.last {
+                                DetailView(
+                                    target: top,
+                                    app: app,
+                                    isWide: layout.isWideScreen,
+                                    bottomPadding: layout.contentBottomPadding,
+                                    onBack: {
+                                        withAnimation(app.animationsEnabled ? .easeOut(duration: 0.22) : nil) {
+                                            app.popDetail()
+                                        }
+                                    }
+                                )
+                                .transition(.move(edge: .trailing))
+                                .zIndex(2)
+                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .zIndex(0)
+
+                    // 宽屏悬浮双胶囊底栏
+                    if layout.useFloatingDock {
+                        HStack(spacing: 12) {
+                            if layout.showNavCapsule {
+                                floatingNavCapsule(palette: palette)
+                            }
+                            if app.player.ui.currentSong != nil {
+                                MiniPlayerBar(
+                                    player: app.player,
+                                    onOpenNowPlaying: { openNowPlaying() },
+                                    onOpenQueue: { openNowPlaying() }
+                                )
+                                .frame(width: layout.miniPlayerWidth)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, layout.miniPlayerBottomOffset)
+                        .zIndex(15)
+                    } else {
+                        // 窄屏 / 左侧栏模式的迷你播控条
                         if app.player.ui.currentSong != nil {
                             MiniPlayerBar(
                                 player: app.player,
                                 onOpenNowPlaying: { openNowPlaying() },
                                 onOpenQueue: { openNowPlaying() }
                             )
-                            .frame(width: layout.miniPlayerWidth)
+                            .frame(maxWidth: layout.miniPlayerWidth ?? .infinity)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, layout.miniPlayerBottomOffset)
+                            .zIndex(15)
+                        }
+
+                        // 窄屏底部导航栏
+                        if layout.showBottomBar {
+                            bottomNavBar(palette: palette)
+                                .zIndex(12)
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, layout.miniPlayerBottomOffset)
-                    .zIndex(15)
-                } else {
-                    // 窄屏 / 左侧栏模式的迷你播控条
-                    if app.player.ui.currentSong != nil {
-                        MiniPlayerBar(
-                            player: app.player,
-                            onOpenNowPlaying: { openNowPlaying() },
-                            onOpenQueue: { openNowPlaying() }
-                        )
-                        .frame(maxWidth: layout.miniPlayerWidth ?? .infinity)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, layout.miniPlayerBottomOffset)
-                        .zIndex(15)
-                    }
-
-                    // 窄屏底部导航栏
-                    if layout.showBottomBar {
-                        bottomNavBar(palette: palette)
-                            .zIndex(12)
-                    }
                 }
-
-                // 全屏沉浸播放页（不透明滑入/滑出，绝不叠淡出防残影）
-                if app.showNowPlaying {
-                    NowPlayingSheet(
-                        app: app,
-                        isWide: layout.isWideScreen,
-                        onDismiss: {
-                            withAnimation(app.animationsEnabled ? .easeOut(duration: 0.26) : nil) {
-                                app.showNowPlaying = false
-                            }
-                        }
-                    )
-                    .transition(.move(edge: .bottom))
-                    .zIndex(30)
+                .background(palette.canvasBg.ignoresSafeArea())
+                .onAppear {
+                    shellWidth = geo.size.width
                 }
-
-                // 全局居中弹窗层 zIndex(40)
-                if let song = app.actionSheetSong {
-                    SongActionModal(song: song, app: app) { app.actionSheetSong = nil }
-                        .zIndex(40)
-                }
-                if let song = app.playlistPickerSong {
-                    PlaylistPickerModal(song: song, app: app) { app.playlistPickerSong = nil }
-                        .zIndex(40)
-                }
-                if app.showTasteSettings {
-                    TasteSettingsModal(app: app) { app.showTasteSettings = false }
-                        .zIndex(40)
-                }
-                if app.showDislikedSheet {
-                    DislikedSongsModal(app: app) { app.showDislikedSheet = false }
-                        .zIndex(40)
-                }
-                if let provider = app.loginTargetProvider {
-                    LoginModal(provider: provider, app: app) { app.loginTargetProvider = nil }
-                        .zIndex(40)
-                }
-
-                // Toast 层 zIndex(60)
-                if let msg = app.toastMessage {
-                    VStack {
-                        Text(msg)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Capsule().fill(Color.black.opacity(0.84)))
-                            .padding(.top, 14)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(60)
+                .onChange(of: geo.size.width) { _, w in
+                    shellWidth = w
                 }
             }
-            .environment(\.munePalette, palette)
-            .preferredColorScheme(app.followSystemScheme ? nil : (palette.isLight ? .light : .dark))
-            .background(palette.canvasBg.ignoresSafeArea())
+            .zIndex(0)
+
+            // 全屏沉浸播放页：提升到外层 ZStack 完全覆盖安全区，彻底消除上下黑边与露底
+            if app.showNowPlaying {
+                NowPlayingSheet(
+                    app: app,
+                    isWide: isWideShell,
+                    onDismiss: {
+                        withAnimation(app.animationsEnabled ? .easeOut(duration: 0.26) : nil) {
+                            app.showNowPlaying = false
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.move(edge: .bottom))
+                .zIndex(30)
+            }
+
+            // 全局居中弹窗层 zIndex(40)
+            if let song = app.actionSheetSong {
+                SongActionModal(song: song, app: app) { app.actionSheetSong = nil }
+                    .zIndex(40)
+            }
+            if let song = app.playlistPickerSong {
+                PlaylistPickerModal(song: song, app: app) { app.playlistPickerSong = nil }
+                    .zIndex(40)
+            }
+            if app.showTasteSettings {
+                TasteSettingsModal(app: app) { app.showTasteSettings = false }
+                    .zIndex(40)
+            }
+            if app.showDislikedSheet {
+                DislikedSongsModal(app: app) { app.showDislikedSheet = false }
+                    .zIndex(40)
+            }
+            if let provider = app.loginTargetProvider {
+                LoginModal(provider: provider, app: app) { app.loginTargetProvider = nil }
+                    .zIndex(40)
+            }
+
+            // Toast 层 zIndex(60)
+            if let msg = app.toastMessage {
+                VStack {
+                    Text(msg)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(Color.black.opacity(0.84)))
+                        .padding(.top, 14)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(60)
+            }
         }
+        .environment(\.munePalette, palette)
+        .preferredColorScheme(app.followSystemScheme ? nil : (palette.isLight ? .light : .dark))
+        .background(palette.canvasBg.ignoresSafeArea())
         .sheet(item: Binding(
             get: { app.webSessionRequest },
             set: { app.webSessionRequest = $0 }

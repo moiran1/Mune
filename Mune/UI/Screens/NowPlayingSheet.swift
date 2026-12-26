@@ -21,7 +21,18 @@ struct NowPlayingSheet: View {
         let song = ui.currentSong
 
         ZStack {
+            // 流光背景铺满整块物理屏幕（穿透上下安全区，彻底消除黑边）
+            FluidAmbientBackground(coverUrl: song?.coverUrl, fallbackAccent: Color(hex: 0xFA3F59))
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
+                // 顶部居中拖拽条（对齐 Coda 原版，支持下拉关闭）
+                Capsule()
+                    .fill(Color.white.opacity(0.38))
+                    .frame(width: 44, height: 4.5)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+
                 // 顶栏
                 HStack(spacing: 12) {
                     Button(action: onDismiss) {
@@ -46,7 +57,7 @@ struct NowPlayingSheet: View {
                                 if !ui.activeSourceLabel.isEmpty {
                                     Text(ui.activeSourceLabel)
                                         .font(.caption2)
-                                        .foregroundStyle(Color.white.opacity(0.7))
+                                        .foregroundStyle(ui.activeIsTrial ? Color.orange : Color.white.opacity(0.78))
                                 }
                             }
                         }
@@ -66,8 +77,17 @@ struct NowPlayingSheet: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 12)
+                .padding(.top, 4)
                 .padding(.bottom, 8)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onEnded { val in
+                            if val.translation.height > 70 {
+                                onDismiss()
+                            }
+                        }
+                )
 
                 // 主内容区
                 if isWide {
@@ -243,20 +263,18 @@ struct NowPlayingSheet: View {
                     .font(.system(size: 16))
                     .padding(.top, 2)
                 }
-                .padding(.bottom, 26)
+                .padding(.bottom, 18)
                 .padding(.top, 6)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                FluidAmbientBackground(coverUrl: song?.coverUrl, fallbackAccent: Color(hex: 0xFA3F59))
-            }
-            .clipped()
 
             if showSourceSwitcher {
-                SourceSwitcherModal(player: player) { showSourceSwitcher = false }
+                SourceSwitcherModal(app: app, player: player) { showSourceSwitcher = false }
                     .zIndex(20)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueueDrawer) {
             QueueDrawerSheet(app: app)
         }
@@ -456,26 +474,28 @@ private struct LyricScrollView: View {
                             Button {
                                 onSeek(line.startMs)
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 5) {
                                     if isActive && !line.words.isEmpty {
                                         Text(buildWordHighlight(line: line, positionMs: progress.lyricPositionMs))
-                                            .font(.system(size: 22, weight: .bold))
+                                            .font(.system(size: 26, weight: .bold))
                                             .multilineTextAlignment(.leading)
+                                            .shadow(color: .white.opacity(0.28), radius: 8)
                                     } else {
                                         Text(line.text)
-                                            .font(.system(size: isActive ? 22 : 17, weight: isActive ? .bold : .medium))
-                                            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.45))
+                                            .font(.system(size: isActive ? 26 : 19, weight: isActive ? .bold : .semibold))
+                                            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.38))
                                             .multilineTextAlignment(.leading)
+                                            .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 8 : 0)
                                     }
                                     if showRomanization, let roma = line.romanization, !roma.isEmpty {
                                         Text(roma)
                                             .font(.caption)
-                                            .foregroundStyle(isActive ? Color.white.opacity(0.75) : Color.white.opacity(0.32))
+                                            .foregroundStyle(isActive ? Color.white.opacity(0.75) : Color.white.opacity(0.30))
                                     }
                                     if showTranslation, let trans = line.translation, !trans.isEmpty {
                                         Text(trans)
-                                            .font(.system(size: isActive ? 15 : 13))
-                                            .foregroundStyle(isActive ? Color.white.opacity(0.82) : Color.white.opacity(0.36))
+                                            .font(.system(size: isActive ? 15 : 13.5, weight: .medium))
+                                            .foregroundStyle(isActive ? Color.white.opacity(0.84) : Color.white.opacity(0.34))
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,6 +508,18 @@ private struct LyricScrollView: View {
                     }
                     .padding(.horizontal, 24)
                 }
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.08),
+                            .init(color: .black, location: 0.88),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
                 .onChange(of: activeIdx) { _, newIdx in
                     guard newIdx >= 0 && newIdx < lines.count else { return }
                     withAnimation(.easeInOut(duration: 0.3)) {

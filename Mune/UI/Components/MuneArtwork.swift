@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MuneArtwork: View {
     let urlString: String?
@@ -6,29 +7,54 @@ struct MuneArtwork: View {
     var cornerRadius: CGFloat = 10
     var fallbackIcon: String = "music.note"
 
+    @State private var loadedImage: UIImage? = nil
+    @State private var loadedKey: String = ""
     @Environment(\.munePalette) private var palette
 
+    private var targetPx: Int {
+        min(1024, max(120, Int((size * 3).rounded())))
+    }
+
+    private var requestKey: String {
+        "\(urlString ?? "")|\(targetPx)"
+    }
+
     var body: some View {
+        let displayImage: UIImage? = {
+            if loadedKey == requestKey, let img = loadedImage {
+                return img
+            }
+            return MuneImageCache.shared.cachedMemoryImage(for: urlString, targetPixelSize: targetPx)
+        }()
+
         Group {
-            if let raw = urlString, let url = URL(string: raw), !raw.isEmpty {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    case .empty, .failure:
-                        placeholder
-                    @unknown default:
-                        placeholder
-                    }
-                }
+            if let img = displayImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 placeholder
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .task(id: requestKey) {
+            let key = requestKey
+            guard let raw = urlString, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                loadedImage = nil
+                loadedKey = key
+                return
+            }
+            if let mem = MuneImageCache.shared.cachedMemoryImage(for: raw, targetPixelSize: targetPx) {
+                loadedImage = mem
+                loadedKey = key
+                return
+            }
+            let img = await MuneImageCache.shared.image(for: raw, targetPixelSize: targetPx)
+            guard !Task.isCancelled else { return }
+            loadedImage = img
+            loadedKey = key
+        }
     }
 
     private var placeholder: some View {

@@ -6,13 +6,34 @@ struct ResolvedAudioStream: Sendable {
     var sourceLabel: String
     var quality: String
     var isLx: Bool
+    var durationMs: Int64
+    var bitrate: Int
+    var sizeBytes: Int64
+    var isTrial: Bool
+    var format: String
 
-    init(url: String, headers: [String: String] = [:], sourceLabel: String, quality: String = "", isLx: Bool = false) {
+    init(
+        url: String,
+        headers: [String: String] = [:],
+        sourceLabel: String,
+        quality: String = "",
+        isLx: Bool = false,
+        durationMs: Int64 = 0,
+        bitrate: Int = 0,
+        sizeBytes: Int64 = 0,
+        isTrial: Bool = false,
+        format: String = ""
+    ) {
         self.url = url
         self.headers = headers
         self.sourceLabel = sourceLabel
         self.quality = quality
         self.isLx = isLx
+        self.durationMs = durationMs
+        self.bitrate = bitrate
+        self.sizeBytes = sizeBytes
+        self.isTrial = isTrial
+        self.format = format
     }
 }
 
@@ -78,6 +99,13 @@ final class ScriptPlatform: @unchecked Sendable {
     }
 
     func canSearch() -> Bool { hasMember("search@1", "searchSongs") }
+    func canAudio() -> Bool {
+        hasMember("playback.audio@1", "getAudioSource") || hasMember("playback.audio@1", "getAudioUrl")
+    }
+    func isForeignSongSource() -> Bool {
+        if hasMember("playback.audio@1", "getForeignAudioSource") { return true }
+        return sourceId.lowercased().contains("foreign")
+    }
     func canLogin() -> Bool {
         hasMember("auth@1", "createQr") ||
             hasMember("auth@1", "sendSmsCode") ||
@@ -319,7 +347,7 @@ final class ScriptPlatform: @unchecked Sendable {
             capability: "playback.audio@1",
             member: member,
             args: [songToDict(song), quality.apiValue],
-            timeoutSec: 20
+            timeoutSec: 12
         ) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "null" else { return nil }
@@ -336,11 +364,43 @@ final class ScriptPlatform: @unchecked Sendable {
             if let h = obj["headers"] as? [String: Any] {
                 for (k, v) in h { headers[k] = String(describing: v) }
             }
-            return ResolvedAudioStream(url: url, headers: headers, sourceLabel: displayName, quality: obj["quality"] as? String ?? quality.apiValue, isLx: false)
+            if !headers.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+                headers["User-Agent"] = defaultBrowserUserAgent
+            }
+            let rawDur = int64Val(obj["durationMs"]) ?? int64Val(obj["duration"]) ?? int64Val(obj["time"]) ?? 0
+            let durMs: Int64 = (rawDur > 0 && rawDur < 1000) ? rawDur * 1000 : rawDur
+            let br = Int(int64Val(obj["bitrate"]) ?? int64Val(obj["br"]) ?? 0)
+            let sizeBytes = int64Val(obj["size"]) ?? int64Val(obj["sizeBytes"]) ?? 0
+            let fmt = stringVal(obj["format"]).isEmpty ? stringVal(obj["type"]) : stringVal(obj["format"])
+            let trialObj = obj["freeTrialInfo"]
+            let hasFreeTrialInfo = trialObj != nil && !(trialObj is NSNull)
+            let trialFlag = hasFreeTrialInfo
+                || (obj["trial"] as? Bool == true)
+                || (obj["isTrial"] as? Bool == true)
+                || (obj["preview"] as? Bool == true)
+                || (obj["isPreview"] as? Bool == true)
+            return ResolvedAudioStream(
+                url: url,
+                headers: headers,
+                sourceLabel: displayName,
+                quality: obj["quality"] as? String ?? quality.apiValue,
+                isLx: false,
+                durationMs: durMs,
+                bitrate: br,
+                sizeBytes: sizeBytes,
+                isTrial: trialFlag,
+                format: fmt
+            )
         } else {
             let clean = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
             guard !clean.isEmpty else { return nil }
-            return ResolvedAudioStream(url: clean, headers: [:], sourceLabel: displayName, quality: quality.apiValue, isLx: false)
+            return ResolvedAudioStream(
+                url: clean,
+                headers: ["User-Agent": defaultBrowserUserAgent],
+                sourceLabel: displayName,
+                quality: quality.apiValue,
+                isLx: false
+            )
         }
     }
 
@@ -545,7 +605,7 @@ final class ScriptPlatform: @unchecked Sendable {
             dataJson = String(data: data, encoding: .utf8)
         }
         let title = nonEmpty(stringVal(o["title"]), stringVal(o["name"]), "未知歌曲")
-        let cover = optString(o["coverUrl"]) ?? optString(o["cover"])
+        let cover = extractCoverUrl(o)
         let dur = int64Val(o["durationMs"]) ?? int64Val(o["duration"]) ?? 0
         return Song(
             id: id,
@@ -581,7 +641,7 @@ final class ScriptPlatform: @unchecked Sendable {
             provider: nonEmpty(stringVal(o["provider"]), sourceId),
             title: nonEmpty(stringVal(o["title"]), stringVal(o["name"]), "歌单"),
             description: stringVal(o["description"]),
-            coverUrl: optString(o["coverUrl"]) ?? optString(o["cover"]),
+            coverUrl: extractCoverUrl(o),
             trackCount: (o["trackCount"] as? NSNumber)?.intValue,
             creatorName: optString(o["creatorName"]),
             isOwned: o["isOwned"] as? Bool ?? false,
@@ -600,7 +660,7 @@ final class ScriptPlatform: @unchecked Sendable {
             provider: nonEmpty(stringVal(o["provider"]), sourceId),
             title: nonEmpty(stringVal(o["title"]), stringVal(o["name"]), "专辑"),
             description: stringVal(o["description"]),
-            coverUrl: optString(o["coverUrl"]) ?? optString(o["cover"]),
+            coverUrl: extractCoverUrl(o),
             artists: parseArtistCredits(o["artists"]),
             trackCount: (o["trackCount"] as? NSNumber)?.intValue,
             publishTime: optString(o["publishTime"])
@@ -618,7 +678,7 @@ final class ScriptPlatform: @unchecked Sendable {
             provider: nonEmpty(stringVal(o["provider"]), sourceId),
             name: nonEmpty(stringVal(o["name"]), "歌手"),
             description: stringVal(o["description"]),
-            coverUrl: optString(o["coverUrl"]) ?? optString(o["cover"]),
+            coverUrl: extractCoverUrl(o),
             trackCount: (o["trackCount"] as? NSNumber)?.intValue,
             albumCount: (o["albumCount"] as? NSNumber)?.intValue
         )
@@ -662,6 +722,19 @@ final class ScriptPlatform: @unchecked Sendable {
         if let s = raw as? String { return s }
         if let n = raw as? NSNumber { return n.stringValue }
         return ""
+    }
+
+    private func extractCoverUrl(_ o: [String: Any]) -> String? {
+        for key in ["coverUrl", "cover", "picUrl", "coverImgUrl", "imgUrl", "imageUrl"] {
+            if let s = optString(o[key]) { return s }
+        }
+        if let alb = o["album"] as? [String: Any] {
+            if let s = optString(alb["coverUrl"]) ?? optString(alb["picUrl"]) { return s }
+        }
+        if let al = o["al"] as? [String: Any] {
+            if let s = optString(al["picUrl"]) ?? optString(al["coverUrl"]) { return s }
+        }
+        return nil
     }
 
     private func optString(_ raw: Any?) -> String? {
