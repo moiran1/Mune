@@ -64,6 +64,7 @@ jobs:
   build-and-test:
     name: Test & Build Unsigned IPA
     runs-on: macos-26-intel
+    timeout-minutes: 25
 
     steps:
       - name: 检出代码
@@ -90,6 +91,7 @@ jobs:
         run: |
           set -e
           mkdir -p /tmp/mune-core-tests
+          echo "=== Compiling core tests ==="
           swiftc -O -parse-as-library \
             -target x86_64-apple-macos14.0 \
             -framework Foundation \
@@ -133,6 +135,7 @@ jobs:
             Mune/UI/Navigation/NavShellLayout.swift \
             scripts/run_core_tests.swift \
             -o /tmp/mune-core-tests/runner
+          echo "=== Running core tests ==="
           /tmp/mune-core-tests/runner
 
       - name: 编译未签名 Release iOS 应用

@@ -980,8 +980,11 @@ final class PlayerController {
 
     /// 实际解析出的跨平台音频与原歌曲时长差异 > 6s 时，静默重拉匹配该时长的歌词并热替换。
     private func hotSwapLyricsForDuration(song: Song, targetDurationMs: Int64, generation gen: Int) {
-        var refSong = song
-        refSong.durationMs = targetDurationMs
+        let refSong: Song = {
+            var s = song
+            s.durationMs = targetDurationMs
+            return s
+        }()
         let candidates = pluginManager.activePlatforms.filter { $0.canSearch() }
         guard !candidates.isEmpty else { return }
         let query = "\(song.title) \(song.artists.first?.name ?? "")"

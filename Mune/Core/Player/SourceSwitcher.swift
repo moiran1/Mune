@@ -184,18 +184,22 @@ final class SourceSwitcher: @unchecked Sendable {
                 if !directRuntimes.isEmpty {
                     group.addTask { [weak self] in
                         guard let self = self else { return nil }
-                        return await self.runLimitedFirstWin(limit: Self.maxDirectLxConcurrency, items: directRuntimes) { lx in
-                            await self.resolveSingleLxRuntime(
-                                lx: lx,
-                                targetSong: song,
-                                originalSongKey: song.stableKey,
-                                desiredQuality: quality,
-                                pluginManager: pluginManager,
-                                blacklistLabels: blacklistLabels,
-                                crossPlatform: false,
-                                expectedDurationMs: song.durationMs
-                            )
+                        let directOps: [@Sendable () async -> ResolvedAudioStream?] = directRuntimes.map { lx in
+                            { [weak self] in
+                                guard let self = self else { return nil }
+                                return await self.resolveSingleLxRuntime(
+                                    lx: lx,
+                                    targetSong: song,
+                                    originalSongKey: song.stableKey,
+                                    desiredQuality: quality,
+                                    pluginManager: pluginManager,
+                                    blacklistLabels: blacklistLabels,
+                                    crossPlatform: false,
+                                    expectedDurationMs: song.durationMs
+                                )
+                            }
                         }
+                        return await self.runLimitedFirstWin(limit: Self.maxDirectLxConcurrency, operations: directOps)
                     }
                 }
             }
@@ -318,29 +322,28 @@ final class SourceSwitcher: @unchecked Sendable {
         return verified
     }
 
-    private func runLimitedFirstWin<T: Sendable>(
+    private func runLimitedFirstWin(
         limit: Int,
-        items: [T],
-        operation: @escaping @Sendable (T) async -> ResolvedAudioStream?
+        operations: [@Sendable () async -> ResolvedAudioStream?]
     ) async -> ResolvedAudioStream? {
-        guard !items.isEmpty else { return nil }
-        let cap = max(1, min(limit, items.count))
+        guard !operations.isEmpty else { return nil }
+        let cap = max(1, min(limit, operations.count))
         return await withTaskGroup(of: ResolvedAudioStream?.self) { group in
             var nextIndex = 0
             while nextIndex < cap {
-                let item = items[nextIndex]
+                let op = operations[nextIndex]
                 nextIndex += 1
-                group.addTask { await operation(item) }
+                group.addTask { await op() }
             }
             while let result = await group.next() {
                 if let hit = result {
                     group.cancelAll()
                     return hit
                 }
-                if nextIndex < items.count && !Task.isCancelled {
-                    let item = items[nextIndex]
+                if nextIndex < operations.count && !Task.isCancelled {
+                    let op = operations[nextIndex]
                     nextIndex += 1
-                    group.addTask { await operation(item) }
+                    group.addTask { await op() }
                 }
             }
             return nil
@@ -432,9 +435,7 @@ final class SourceSwitcher: @unchecked Sendable {
             }
         }
 
-        return await runLimitedFirstWin(limit: Self.maxCrossPlatformAudioConcurrency, items: tasks) { op in
-            await op()
-        }
+        return await runLimitedFirstWin(limit: Self.maxCrossPlatformAudioConcurrency, operations: tasks)
     }
 
     private func rankedLxRuntimes(_ runtimes: [LxRuntime]) -> [LxRuntime] {
