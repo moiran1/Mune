@@ -240,7 +240,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("[\(log.scope)] \(log.level.uppercased())")
                             .font(.caption2.bold())
-                            .foregroundStyle(log.level == "error" ? .red : (log.level == "warn" ? .orange : .secondary))
+                            .foregroundStyle(log.level == "error" ? Color.red : (log.level == "warn" ? Color.orange : Color.secondary))
                         Text(log.message)
                             .font(.caption)
                             .textSelection(.enabled)
@@ -540,7 +540,7 @@ struct SettingsView: View {
                             .font(.subheadline.weight(.semibold))
                         Text(pm.availableUpdates.isEmpty ? "暂无待更新插件" : "发现 \(pm.availableUpdates.count) 个插件有新版本")
                             .font(.caption)
-                            .foregroundStyle(pm.availableUpdates.isEmpty ? .secondary : .orange)
+                            .foregroundStyle(pm.availableUpdates.isEmpty ? Color.secondary : Color.orange)
                     }
                     Spacer()
                     if pm.checkingUpdates {
