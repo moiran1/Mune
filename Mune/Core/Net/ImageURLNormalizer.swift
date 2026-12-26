@@ -129,7 +129,7 @@ enum ImageURLNormalizer {
             let tier = qqImageTiers.first { $0 >= size } ?? qqImageTiers[qqImageTiers.count - 1]
             components.path = components.path.replacingOccurrences(
                 of: qqPhotoPattern,
-                with: "$1R\(tier)x\(tier)$2",
+                with: "$1R\(tier)x\(tier)M000$2",
                 options: .regularExpression
             )
             return components.url

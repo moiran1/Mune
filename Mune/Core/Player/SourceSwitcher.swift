@@ -660,8 +660,8 @@ final class SourceSwitcher: @unchecked Sendable {
         combined.sort { a, b in
             let ta = tierResolver?(a) ?? a.readinessTier
             let tb = tierResolver?(b) ?? b.readinessTier
-            if tb != ta { return tb > ta }
-            if b.matchScore != a.matchScore { return b.matchScore > a.matchScore }
+            if ta != tb { return ta > tb }
+            if a.matchScore != b.matchScore { return a.matchScore > b.matchScore }
             let ra = orderMap[a.sourceId] ?? fallbackRank
             let rb = orderMap[b.sourceId] ?? fallbackRank
             return ra < rb
