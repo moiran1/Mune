@@ -22,6 +22,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "0.4.1",
+          "buildVersion": "401",
+          "date": "2026-12-26",
+          "localizedDescription": "修复社区插件源拉取与 .codaplugin 安装报「不是有效包」问题：对齐原版 Coda 干净下载通道（保留 Cookie 与重定向、403/406 自动带 UA 重试）、支持 GitHub /blob/ 转 raw、jsDelivr 镜像回退、Git LFS 指针自动跳转、更多索引字段与相对路径补全、尾部 EOCD ZIP 识别，并在插件设置页常驻显示详细报错。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.4.1/Mune-unsigned.ipa",
+          "size": 2265793,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.4.0",
           "buildVersion": "400",
           "date": "2026-12-26",
