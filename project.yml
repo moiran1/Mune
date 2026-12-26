@@ -10,8 +10,8 @@ settings:
     SWIFT_VERSION: "5.9"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.3.0"
-    CURRENT_PROJECT_VERSION: "300"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "400"
     DEVELOPMENT_LANGUAGE: zh-Hans
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
@@ -37,12 +37,11 @@ targets:
       - sdk: libz.tbd
       - sdk: JavaScriptCore.framework
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: MediaPlayer.framework
       - sdk: WebKit.framework
       - sdk: Security.framework
       - sdk: CryptoKit.framework
-    info:
-      path: Mune/Info.plist
     settings:
       base:
         PRODUCT_NAME: Mune

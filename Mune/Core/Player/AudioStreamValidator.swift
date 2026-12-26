@@ -1,8 +1,26 @@
 import Foundation
 
+struct FlacHeaderInfo: Sendable, Equatable {
+    let sampleRate: Int
+    let bitDepth: Int
+    let channels: Int
+
+    var isHiRes: Bool {
+        sampleRate > 48_000 || bitDepth > 16
+    }
+
+    var badgeText: String {
+        let khz = sampleRate % 1000 == 0
+            ? "\(sampleRate / 1000)kHz"
+            : String(format: "%.1fkHz", Double(sampleRate) / 1000.0)
+        return "\(bitDepth)bit/\(khz)"
+    }
+}
+
 struct StreamValidationResult: Sendable, Equatable {
     let isTrialOrIncomplete: Bool
     let reason: String
+    var detectedFormatBadge: String? = nil
 
     static let ok = StreamValidationResult(isTrialOrIncomplete: false, reason: "")
 }
@@ -149,5 +167,22 @@ enum AudioStreamValidator {
         }
         let range = NSRange(text.startIndex..., in: text)
         return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    /// 解析 FLAC 文件前 42 字节 STREAMINFO 头，返回真实采样率、位深与声道数（移植自原版 Coda `AudioQualityCheck.flacTier`）。
+    static func parseFlacHeader(_ header: Data) -> FlacHeaderInfo? {
+        let bytes = Array(header.prefix(42))
+        guard bytes.count == 42,
+              bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43, // "fLaC"
+              (bytes[4] & 0x7F) == 0,
+              bytes[5] == 0, bytes[6] == 0, bytes[7] == 34 else {
+            return nil
+        }
+        let info = bytes[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let sampleRate = Int(info >> 44)
+        let channels = Int((info >> 41) & 0x07) + 1
+        let bitDepth = Int((info >> 36) & 0x1F) + 1
+        guard sampleRate > 0, bitDepth > 0 else { return nil }
+        return FlacHeaderInfo(sampleRate: sampleRate, bitDepth: bitDepth, channels: channels)
     }
 }

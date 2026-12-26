@@ -108,6 +108,16 @@ final class AppPreferences: @unchecked Sendable {
         set { defaults.set(newValue, forKey: "mune_auto_check_plugin_updates") }
     }
 
+    var matchOnlySourceIds: [String] {
+        get { load([String].self, key: "mune_match_only_sources") ?? [] }
+        set { save(newValue, key: "mune_match_only_sources") }
+    }
+
+    var crossfadeDurationSec: Double {
+        get { defaults.object(forKey: "mune_crossfade_sec") as? Double ?? 0 }
+        set { defaults.set(max(0, min(8.0, newValue)), forKey: "mune_crossfade_sec") }
+    }
+
     var searchHistory: [String] {
         get { load([String].self, key: "mune_search_history") ?? [] }
         set { save(Array(newValue.prefix(20)), key: "mune_search_history") }

@@ -15,6 +15,7 @@ struct DetailView: View {
     @State private var loadedKey = ""
     @State private var multiSelectMode = false
     @State private var selectedKeys = Set<String>()
+    @State private var headerTint: Color? = nil
     @Environment(\.munePalette) private var palette
 
     var body: some View {
@@ -134,7 +135,31 @@ struct DetailView: View {
                 .padding(.bottom, NavShellLayout.multiSelectBottomOffset(isWide: isWide, hasMiniPlayer: app.player.ui.currentSong != nil, atTopLevel: false))
             }
         }
-        .background(palette.canvasBg.ignoresSafeArea())
+        .background {
+            ZStack(alignment: .top) {
+                palette.canvasBg.ignoresSafeArea()
+                if let tint = headerTint {
+                    LinearGradient(
+                        colors: [tint.opacity(0.32), tint.opacity(0.10), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 280)
+                    .ignoresSafeArea(edges: .top)
+                }
+            }
+        }
+        .task(id: target.coverUrl ?? "") {
+            guard let raw = target.coverUrl, !raw.isEmpty,
+                  let img = await MuneImageCache.shared.image(for: raw, targetPixelSize: 200) else {
+                headerTint = nil
+                return
+            }
+            let pal = ArtworkColorExtractor.extract(from: img, cacheKey: raw)
+            withAnimation(.easeInOut(duration: 0.45)) {
+                headerTint = pal.accent
+            }
+        }
         .sheet(isPresented: $showFullIntro) {
             NavigationStack {
                 ScrollView {

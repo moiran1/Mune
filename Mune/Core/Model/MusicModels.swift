@@ -176,6 +176,7 @@ struct TimedLyricLine: Codable, Hashable, Sendable {
     var translation: String?
     var romanization: String?
     var words: [LyricWord]
+    var isOppositeAgent: Bool = false
 
     init(
         startMs: Int64,
@@ -183,7 +184,8 @@ struct TimedLyricLine: Codable, Hashable, Sendable {
         text: String,
         translation: String? = nil,
         romanization: String? = nil,
-        words: [LyricWord] = []
+        words: [LyricWord] = [],
+        isOppositeAgent: Bool = false
     ) {
         self.startMs = startMs
         self.endMs = endMs
@@ -191,6 +193,7 @@ struct TimedLyricLine: Codable, Hashable, Sendable {
         self.translation = translation
         self.romanization = romanization
         self.words = words
+        self.isOppositeAgent = isOppositeAgent
     }
 }
 

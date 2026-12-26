@@ -5,11 +5,14 @@ enum LyricParser {
 
     static func parseLyricsData(_ data: LyricsData) -> [TimedLyricLine] {
         var lines: [TimedLyricLine] = []
-        if !data.yrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !data.ttml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines = TTMLParser.parse(data.ttml)
+        }
+        if lines.isEmpty && !data.yrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines = parseYrcOrQrc(data.yrc)
-        } else if !data.qrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if lines.isEmpty && !data.qrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines = parseYrcOrQrc(data.qrc)
-        } else if !data.krc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if lines.isEmpty && !data.krc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines = parseKrc(data.krc)
         }
         if lines.isEmpty && !data.lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -36,7 +39,7 @@ enum LyricParser {
             mergeSecondary(into: &lines, secondary: roma, isTranslation: false)
         }
 
-        return lines
+        return filterNoiseLines(lines)
     }
 
     static func parseLrc(_ text: String) -> [TimedLyricLine] {
@@ -170,6 +173,29 @@ enum LyricParser {
 
     static func isPlaceholder(_ text: String) -> Bool {
         placeholderTokens.contains(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static let noiseLineRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "^\\s*(作词|作曲|编曲|词|曲|制作人|制作|监制|混音|母带|录音|和声|配唱|发行|出品|企划|宣传|统筹|版权|版权声明|OP|SP|Lyricist|Composer|Arranger|Producer|Mixed by|Mastered by)\\s*[:：]",
+        options: [.caseInsensitive]
+    )
+
+    static func isMetadataNoiseLine(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if lower.contains("版权声明") || lower.contains("未经许可") || lower.contains("不得翻唱") || lower.contains("文/曲") {
+            return true
+        }
+        guard let re = noiseLineRegex else { return false }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return re.firstMatch(in: trimmed, range: range) != nil
+    }
+
+    /// 过滤作词/作曲/版权声明等非正文行；仅当过滤后仍保留 >= 3 行正文时生效，避免误删整首歌。
+    static func filterNoiseLines(_ lines: [TimedLyricLine]) -> [TimedLyricLine] {
+        let filtered = lines.filter { !isMetadataNoiseLine($0.text) }
+        return filtered.count >= 3 ? filtered : lines
     }
 
     /// 若歌曲主体以中文为主，则不强制等待外文译文

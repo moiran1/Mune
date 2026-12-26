@@ -22,8 +22,12 @@ struct NowPlayingSheet: View {
 
         ZStack {
             // 流光背景铺满整块物理屏幕（穿透上下安全区，彻底消除黑边）
-            FluidAmbientBackground(coverUrl: song?.coverUrl, fallbackAccent: Color(hex: 0xFA3F59))
-                .ignoresSafeArea()
+            FluidAmbientBackground(
+                coverUrl: song?.coverUrl,
+                fallbackAccent: Color(hex: 0xFA3F59),
+                isPlaying: ui.isPlaying
+            )
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 // 顶部居中拖拽条（对齐 Coda 原版，支持下拉关闭）
@@ -58,6 +62,14 @@ struct NowPlayingSheet: View {
                                     Text(ui.activeSourceLabel)
                                         .font(.caption2)
                                         .foregroundStyle(ui.activeIsTrial ? Color.orange : Color.white.opacity(0.78))
+                                }
+                                if !ui.activeFormatBadge.isEmpty {
+                                    Text(ui.activeFormatBadge)
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.white.opacity(0.18)))
                                 }
                             }
                         }
@@ -204,7 +216,7 @@ struct NowPlayingSheet: View {
                     }
 
                     // 辅助工具行
-                    HStack(spacing: 26) {
+                    HStack(spacing: 18) {
                         Button {
                             app.toggleVinylMode()
                         } label: {
@@ -224,6 +236,17 @@ struct NowPlayingSheet: View {
                                 .background(Capsule().stroke(Color.white.opacity(0.4), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            PiPLyricController.shared.toggle(player: player, showTranslation: app.showLyricTranslation)
+                        } label: {
+                            Image(systemName: PiPLyricController.shared.isActive ? "pip.exit" : "pip.enter")
+                                .foregroundStyle(PiPLyricController.shared.isActive ? Color(hex: 0xFA3F59) : Color.white.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+
+                        AirPlayRouteButton()
+                            .frame(width: 22, height: 22)
 
                         Button {
                             player.loadExtrasForCurrent()
@@ -469,36 +492,56 @@ private struct LyricScrollView: View {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 18) {
                         Spacer().frame(height: 80)
+                        // 前奏呼吸等待指示点（距首句 > 4s 时显示）
+                        if let first = lines.first, first.startMs > 4_000, progress.lyricPositionMs < first.startMs - 500 {
+                            InterludeDotsView(isActive: true)
+                                .padding(.bottom, 6)
+                        }
                         ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                             let isActive = idx == activeIdx
+                            let isOpposite = line.isOppositeAgent
+                            let hAlign: HorizontalAlignment = isOpposite ? .trailing : .leading
+                            let tAlign: TextAlignment = isOpposite ? .trailing : .leading
+                            let fAlign: Alignment = isOpposite ? .trailing : .leading
+
                             Button {
                                 onSeek(line.startMs)
                             } label: {
-                                VStack(alignment: .leading, spacing: 5) {
+                                VStack(alignment: hAlign, spacing: 5) {
                                     if isActive && !line.words.isEmpty {
                                         Text(buildWordHighlight(line: line, positionMs: progress.lyricPositionMs))
                                             .font(.system(size: 26, weight: .bold))
-                                            .multilineTextAlignment(.leading)
-                                            .shadow(color: .white.opacity(0.28), radius: 8)
+                                            .multilineTextAlignment(tAlign)
+                                            .shadow(color: .white.opacity(0.32), radius: 9)
                                     } else {
                                         Text(line.text)
                                             .font(.system(size: isActive ? 26 : 19, weight: isActive ? .bold : .semibold))
                                             .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.38))
-                                            .multilineTextAlignment(.leading)
+                                            .multilineTextAlignment(tAlign)
                                             .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 8 : 0)
                                     }
                                     if showRomanization, let roma = line.romanization, !roma.isEmpty {
                                         Text(roma)
                                             .font(.caption)
                                             .foregroundStyle(isActive ? Color.white.opacity(0.75) : Color.white.opacity(0.30))
+                                            .multilineTextAlignment(tAlign)
                                     }
                                     if showTranslation, let trans = line.translation, !trans.isEmpty {
                                         Text(trans)
                                             .font(.system(size: isActive ? 15 : 13.5, weight: .medium))
                                             .foregroundStyle(isActive ? Color.white.opacity(0.84) : Color.white.opacity(0.34))
+                                            .multilineTextAlignment(tAlign)
+                                    }
+                                    // 间奏呼吸等待点（与下一句间隔 > 6s 且当前句已结束）
+                                    if idx + 1 < lines.count,
+                                       lines[idx + 1].startMs - line.endMs > 6_000,
+                                       progress.lyricPositionMs >= line.endMs,
+                                       progress.lyricPositionMs < lines[idx + 1].startMs - 500 {
+                                        InterludeDotsView(isActive: true)
+                                            .padding(.top, 8)
                                     }
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: fAlign)
                                 .padding(.vertical, 2)
                             }
                             .buttonStyle(.plain)
@@ -534,11 +577,43 @@ private struct LyricScrollView: View {
         var result = AttributedString()
         for word in line.words {
             var seg = AttributedString(word.text)
-            let isLit = positionMs >= word.startMs
-            seg.foregroundColor = isLit ? .white : Color.white.opacity(0.45)
+            let endMs = word.startMs + max(1, word.durationMs)
+            if positionMs >= endMs {
+                seg.foregroundColor = .white
+            } else if positionMs >= word.startMs {
+                let frac = min(1.0, max(0.0, Double(positionMs - word.startMs) / Double(max(1, word.durationMs))))
+                seg.foregroundColor = Color.white.opacity(0.45 + 0.55 * frac)
+            } else {
+                seg.foregroundColor = Color.white.opacity(0.42)
+            }
             result.append(seg)
         }
         return result
+    }
+}
+
+private struct InterludeDotsView: View {
+    let isActive: Bool
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ForEach(0..<3, id: \.self) { i in
+                Circle()
+                    .fill(Color.white.opacity(pulse ? 0.85 : 0.28))
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulse ? 1.15 : 0.82)
+                    .animation(
+                        .easeInOut(duration: 0.75)
+                            .repeatForever(autoreverses: true)
+                            .delay(Double(i) * 0.2),
+                        value: pulse
+                    )
+            }
+        }
+        .onAppear {
+            if isActive { pulse = true }
+        }
     }
 }
 
@@ -600,9 +675,17 @@ private struct QueueDrawerSheet: View {
 private struct ExtrasDrawerSheet: View {
     let player: PlayerController
     @Binding var selectedTab: Int
+    @State private var commentProviderId: String = ""
+    @State private var switchedHot: [SongComment] = []
+    @State private var switchedLatest: [SongComment] = []
+    @State private var loadingComments = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let commentPlats = player.availableCommentProviders()
+        let curSongProvider = player.ui.currentSong?.provider ?? ""
+        let activeProvider = commentProviderId.isEmpty ? curSongProvider : commentProviderId
+
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("", selection: $selectedTab) {
@@ -612,11 +695,42 @@ private struct ExtrasDrawerSheet: View {
                 .pickerStyle(.segmented)
                 .padding()
 
+                if selectedTab == 0 && commentPlats.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(commentPlats, id: \.sourceId) { plat in
+                                let active = activeProvider == plat.sourceId
+                                Button {
+                                    commentProviderId = plat.sourceId
+                                    loadSwitchedComments(providerId: plat.sourceId)
+                                } label: {
+                                    Text(PlatformBrandHelper.shortName(for: plat.sourceId))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(active ? Color.white : Color.primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(active ? Color(hex: 0xFA3F59) : Color.secondary.opacity(0.18)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                    }
+                }
+
                 List {
                     if selectedTab == 0 {
-                        let list = player.ui.commentsHot.isEmpty ? player.ui.commentsLatest : player.ui.commentsHot
-                        if list.isEmpty {
-                            Text("暂无评论").foregroundStyle(.secondary)
+                        let list: [SongComment] = {
+                            if activeProvider == curSongProvider {
+                                return player.ui.commentsHot.isEmpty ? player.ui.commentsLatest : player.ui.commentsHot
+                            }
+                            return switchedHot.isEmpty ? switchedLatest : switchedHot
+                        }()
+                        if loadingComments {
+                            ProgressView("正在跨平台加载评论…")
+                        } else if list.isEmpty {
+                            Text("该平台暂无评论").foregroundStyle(.secondary)
                         } else {
                             ForEach(list) { c in
                                 VStack(alignment: .leading, spacing: 6) {
@@ -658,6 +772,23 @@ private struct ExtrasDrawerSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("关闭") { dismiss() }
                 }
+            }
+        }
+    }
+
+    private func loadSwitchedComments(providerId: String) {
+        guard let song = player.ui.currentSong else { return }
+        if providerId == song.provider {
+            loadingComments = false
+            return
+        }
+        loadingComments = true
+        Task {
+            let (hot, latest) = await player.loadComments(for: song, onProvider: providerId)
+            await MainActor.run {
+                switchedHot = hot
+                switchedLatest = latest
+                loadingComments = false
             }
         }
     }

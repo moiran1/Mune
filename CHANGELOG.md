@@ -1,5 +1,31 @@
 # 更新日志
 
+## [v0.4.0] - 2026-12-26
+
+彻底修复 SideStore 侧载黑边与 `Info.plist` 覆写问题，上线 SideStore/AltStore 自动更新源，并批量补齐对齐原版 Coda `v0.1.7` 与系统级体验：
+
+### 重大修复（SideStore 必升）
+- **彻底修复 SideStore 侧载上下黑边与后台/文件权限丢失**：移除 `project.yml` 中触发 XcodeGen 模板覆写的 `info: path:` 声明，完整保留 `Mune/Info.plist` 中的 `UILaunchScreen`、`UIBackgroundModes: [audio]`、`UIFileSharingEnabled`、`LSSupportsOpeningDocumentsInPlace`、`NSAppTransportSecurity`、`CADisableMinimumFrameDurationOnPhone`（120Hz）与真实版本号；新增 `UTExportedTypeDeclarations` 注册 `.codaplugin` 文件类型；并在 CI 打包阶段增加 `plutil` 强校验门禁。
+- **新增 SideStore / AltStore 订阅源 `altstore-source.json`**：支持一次性添加源后接收后续版本更新推送；「设置 → 存储、备份与日志」内提供一键复制源地址。
+
+### 歌词与音质升级
+- **AMLL TTML 逐字歌词库与降噪**：新增 `TTMLParser` 与 `AMLLLyricsClient`（支持 `ncm-lyrics` / `qq-lyrics` / `am-lyrics` / `spotify-lyrics` 三路镜像），切歌并发竞速自动升级精校逐字歌词；`LyricParser` 优先解析 TTML 并过滤作词/作曲/版权声明等非正文行。
+- **歌词视觉与动效升级**：支持逐字平滑亮度扫光、对唱副声部（`ttm:agent="v2"`）右对齐，以及前奏/长间奏三点呼吸等待动画。
+- **FLAC 真音质头探测**：`AudioStreamValidator.parseFlacHeader` 在轻量 `Range: bytes=0-41` 探测中直接解析真实采样率/位深/声道数（如 `24bit/96kHz`），并在播放页顶栏以徽标展示。
+
+### 视觉与系统级能力
+- **封面实时主色提取 + 动态漂移流光 + 详情页沉浸底色**：新增 `ArtworkColorExtractor`（`16×16` RGBA 采样 + `NSCache`），驱动 `FluidAmbientBackground` 低功耗呼吸漂移（播放停则静）与专辑/歌单详情页柔和主色渐变底色。
+- **画中画（PiP）桌面悬浮逐字歌词（零 Extension）**：新增 `PiPLyricController`，利用 `AVSampleBufferDisplayLayer` + `AVPictureInPictureController` 在桌面/其他 App 上悬浮显示实时逐字歌词与翻译（SideStore 与 LiveContainer 通用），支持窗内播放/暂停与快进退。
+- **原生 AirPlay / 蓝牙输出路由 + Siri 快捷指令**：播放页底栏接入 `AVRoutePickerView`；新增 `MuneAppIntents`（播放/暂停、下一首、喜欢当前歌曲、私人漫游）。
+
+### 插件与交互增强
+- **插件三态管理（完整启用 / 仅用于匹配 / 停用）**：支持将纯换源/纯歌词插件设为「仅匹配」，从首页/推荐/搜索隐藏，后台仍参与跨平台换源与歌词兜底。
+- **跨平台评论切换**：歌曲详情评论栏支持一键切换其他支持评论的平台拉取热评。
+- **短信验证码登录**：`LoginModal` 与 `ScriptPlatform` 补充 `sendSmsCode` / `loginBySms`（支持 60s 倒计时，插件声明时自动显现）。
+- **切歌平滑淡入淡出（Crossfade）**：设置页「播放偏好」可选关闭 / 1.5s / 3s / 5s。
+
+---
+
 ## [v0.3.0] - 2026-12-26
 
 融合 iOS 原版 Coda (`Wow-CaiCai/Coda`)、鸿蒙版与安卓版三端经验，全面升级封面加载、全屏播放页视觉、音源匹配与流畅播控：

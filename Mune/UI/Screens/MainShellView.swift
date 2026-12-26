@@ -15,6 +15,12 @@ struct MainShellView: View {
         let isWideShell = shellWidth >= NavShellLayout.wideBreakpoint
 
         ZStack {
+            // 隐藏的 PiP 宿主层：确保离开播放页后桌面悬浮逐字歌词依然常驻不断
+            PiPLyricHostView()
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+
             GeometryReader { geo in
                 let atTopLevel = app.detailStack.isEmpty
                 let layout = NavShellLayout.compute(

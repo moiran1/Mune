@@ -13,7 +13,7 @@ struct HomeView: View {
     @Environment(\.munePalette) private var palette
 
     var body: some View {
-        let platforms = app.pluginManager.activePlatforms
+        let platforms = app.pluginManager.browsingPlatforms
         let hideBadge = selectedPlatform != "all"
 
         VStack(spacing: 0) {
@@ -190,7 +190,7 @@ struct HomeView: View {
         }
         .task {
             let saved = app.prefs.savedHomePartition
-            if !saved.isEmpty && selectedPlatform != saved && (saved == "all" || app.pluginManager.activePlatforms.contains(where: { $0.sourceId == saved })) {
+            if !saved.isEmpty && selectedPlatform != saved && (saved == "all" || app.pluginManager.browsingPlatforms.contains(where: { $0.sourceId == saved })) {
                 selectedPlatform = saved
             }
             if playlists.isEmpty && songs.isEmpty {
@@ -241,7 +241,7 @@ struct HomeView: View {
     }
 
     private func loadFeed() async {
-        let platforms = app.pluginManager.activePlatforms
+        let platforms = app.pluginManager.browsingPlatforms
         guard !platforms.isEmpty else {
             playlists = []
             songs = []

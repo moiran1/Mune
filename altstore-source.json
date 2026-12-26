@@ -1,0 +1,70 @@
+{
+  "name": "Mune",
+  "subtitle": "無然 · 开源原生多源音乐客户端",
+  "description": "兼容 .codaplugin 插件协议与洛雪自定义音源的 iOS 17.0+ 原生 SwiftUI 音乐播放器（上游致谢 Wow-CaiCai/Coda）。",
+  "identifier": "com.moiran.mune.source",
+  "sourceURL": "https://raw.githubusercontent.com/moiran1/Mune/main/altstore-source.json",
+  "website": "https://github.com/moiran1/Mune",
+  "iconURL": "https://raw.githubusercontent.com/moiran1/Mune/main/Mune/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "tintColor": "#FA3F59",
+  "featuredApps": [
+    "com.moiran.mune"
+  ],
+  "apps": [
+    {
+      "name": "Mune",
+      "bundleIdentifier": "com.moiran.mune",
+      "developerName": "moiran1",
+      "subtitle": "兼容插件与自定义音源的原生音乐播放器",
+      "localizedDescription": "Mune 是基于 SwiftUI 与原生 JavaScriptCore 隔离沙箱构建的 iOS 17.0+ 音乐客户端，兼容 .codaplugin（0.1.7 协议）与洛雪自定义音源脚本，支持逐字歌词、AMLL TTML 歌词库、画中画桌面悬浮歌词、跨平台换源与 WebDAV 同步。本应用不内置任何受版权保护的音源。",
+      "iconURL": "https://raw.githubusercontent.com/moiran1/Mune/main/Mune/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "#FA3F59",
+      "category": "entertainment",
+      "versions": [
+        {
+          "version": "0.4.0",
+          "buildVersion": "400",
+          "date": "2026-12-26",
+          "localizedDescription": "修复 SideStore 侧载黑边与 Info.plist 覆写问题；新增 SideStore/AltStore 订阅源、AMLL TTML 逐字歌词与扫光、封面主色动态流光与详情底色、画中画悬浮歌词、AirPlay 路由、FLAC 真音质探测、插件三态 matchOnly、跨平台评论、短信登录、淡入淡出与 Siri 快捷指令。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.4.0/Mune-unsigned.ipa",
+          "size": 2115875,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "0.3.0",
+          "buildVersion": "300",
+          "date": "2026-12-26",
+          "localizedDescription": "修复播放页黑边与网易云封面加载问题，融合三端升级音源匹配、试听过滤、CDN 容灾与鸿蒙对齐版换源页。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.3.0/Mune-unsigned.ipa",
+          "size": 2115875,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "0.2.0",
+          "buildVersion": "200",
+          "date": "2026-12-26",
+          "localizedDescription": "修复真机首测 10 项问题，重构设置二级菜单、插件按需安装与更新检测、推荐筛选与歌曲操作菜单。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.2.0/Mune-unsigned.ipa",
+          "size": 1957990,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "0.1.0",
+          "buildVersion": "100",
+          "date": "2026-12-25",
+          "localizedDescription": "首个可用版本。",
+          "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.1.0/Mune-unsigned.ipa",
+          "size": 1689234,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSPhotoLibraryAddUsageDescription": "用于将听歌报告或封面卡片保存到相册。"
+        }
+      }
+    }
+  ],
+  "news": []
+}

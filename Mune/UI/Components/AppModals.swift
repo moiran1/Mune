@@ -1111,6 +1111,11 @@ struct LoginModal: View {
     @State private var qrImage: UIImage? = nil
     @State private var qrKey: String? = nil
     @State private var pollTask: Task<Void, Never>? = nil
+    @State private var showSmsMode = false
+    @State private var phoneInput = ""
+    @State private var smsCodeInput = ""
+    @State private var smsCooldown = 0
+    @State private var smsBusy = false
     @Environment(\.munePalette) private var palette
 
     var body: some View {
@@ -1135,19 +1140,119 @@ struct LoginModal: View {
                     .foregroundStyle(palette.textSecondary)
                     .multilineTextAlignment(.center)
 
+                if showSmsMode, let plat = plat, plat.canSmsLogin() {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            TextField("手机号", text: $phoneInput)
+                                .keyboardType(.phonePad)
+                                .textFieldStyle(.roundedBorder)
+                            Button(smsCooldown > 0 ? "\(smsCooldown)s" : "发送验证码") {
+                                sendSms(plat)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(smsCooldown > 0 || smsBusy || phoneInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        TextField("短信验证码", text: $smsCodeInput)
+                            .keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder)
+                        Button("验证码登录") {
+                            submitSms(plat)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .disabled(smsBusy || phoneInput.trimmingCharacters(in: .whitespaces).isEmpty || smsCodeInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+
                 HStack(spacing: 10) {
                     if plat?.hasMember("auth@1", "createQr") == true {
-                        Button("扫码登录") { startQr(plat!) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(palette.accent)
+                        Button("扫码登录") {
+                            showSmsMode = false
+                            startQr(plat!)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                    }
+                    if plat?.canSmsLogin() == true {
+                        Button("短信登录") {
+                            pollTask?.cancel()
+                            qrImage = nil
+                            showSmsMode = true
+                            statusText = "请输入手机号获取验证码"
+                        }
+                        .buttonStyle(.bordered)
                     }
                     if plat?.hasMember("auth@1", "webLogin") == true || plat?.hasMember("auth@1", "login") == true {
-                        Button("网页登录") { startWeb(plat!) }
-                            .buttonStyle(.bordered)
+                        Button("网页登录") {
+                            showSmsMode = false
+                            startWeb(plat!)
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
             .padding(24)
+        }
+    }
+
+    private func sendSms(_ plat: ScriptPlatform) {
+        let phone = phoneInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phone.isEmpty else { return }
+        smsBusy = true
+        statusText = "正在发送验证码…"
+        Task {
+            do {
+                try await plat.sendSmsCode(phone: phone)
+                await MainActor.run {
+                    smsBusy = false
+                    smsCooldown = 60
+                    statusText = "验证码已发送，请查收短信"
+                }
+                while await MainActor.run(body: { smsCooldown > 0 }) {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    await MainActor.run {
+                        if smsCooldown > 0 { smsCooldown -= 1 }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    smsBusy = false
+                    statusText = "发送失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func submitSms(_ plat: ScriptPlatform) {
+        let phone = phoneInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = smsCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phone.isEmpty, !code.isEmpty else { return }
+        smsBusy = true
+        statusText = "正在验证登录…"
+        Task {
+            do {
+                let res = try await plat.loginBySms(phone: phone, code: code)
+                let prof = await plat.getProfile(credentials: res.credentials)
+                let json = PluginRuntime.toJsonString(res.credentials)
+                await MainActor.run {
+                    smsBusy = false
+                    app.saveAccount(AccountRecord(
+                        provider: provider,
+                        nickname: prof?.nickname ?? res.nickname ?? PlatformBrandHelper.displayName(for: provider),
+                        avatarUrl: prof?.avatarUrl ?? "",
+                        userId: prof?.userId ?? "",
+                        credentialsJson: json,
+                        updatedAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    ))
+                    app.showToast("登录成功")
+                    onDismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    smsBusy = false
+                    statusText = "登录失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 

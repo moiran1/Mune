@@ -109,8 +109,40 @@ final class ScriptPlatform: @unchecked Sendable {
     func canLogin() -> Bool {
         hasMember("auth@1", "createQr") ||
             hasMember("auth@1", "sendSmsCode") ||
+            hasMember("auth@1", "sendSms") ||
+            hasMember("auth@1", "sendCaptcha") ||
             hasMember("auth@1", "webLogin") ||
             hasMember("auth@1", "login")
+    }
+
+    func canSmsLogin() -> Bool {
+        (hasMember("auth@1", "sendSmsCode") || hasMember("auth@1", "sendSms") || hasMember("auth@1", "sendCaptcha")) &&
+            (hasMember("auth@1", "loginBySms") || hasMember("auth@1", "loginWithPhone") || hasMember("auth@1", "verifySmsCode"))
+    }
+
+    func sendSmsCode(phone: String) async throws {
+        let member: String
+        if hasMember("auth@1", "sendSmsCode") { member = "sendSmsCode" }
+        else if hasMember("auth@1", "sendSms") { member = "sendSms" }
+        else { member = "sendCaptcha" }
+        _ = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone], timeoutSec: 15)
+    }
+
+    func loginBySms(phone: String, code: String) async throws -> AuthSessionResult {
+        let member: String
+        if hasMember("auth@1", "loginBySms") { member = "loginBySms" }
+        else if hasMember("auth@1", "loginWithPhone") { member = "loginWithPhone" }
+        else { member = "verifySmsCode" }
+        let raw = try await runtime.invokeMember(sourceId: sourceId, capability: "auth@1", member: member, args: [phone, code], timeoutSec: 20)
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw HostCryptoError.invalidInput("短信登录返回无效响应")
+        }
+        let creds = toStringMap(obj["credentials"]) ?? toStringMap(obj) ?? [:]
+        guard !creds.isEmpty else {
+            throw HostCryptoError.cryptoFailure(optString(obj["message"]) ?? "验证码登录失败")
+        }
+        return AuthSessionResult(credentials: creds, nickname: optString(obj["nickname"]))
     }
     func canHome() -> Bool {
         hasMember("coda.home@1", "getHomeFeed") ||

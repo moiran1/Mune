@@ -17,7 +17,7 @@ struct ForYouView: View {
     @Environment(\.munePalette) private var palette
 
     private var searchablePlatforms: [ScriptPlatform] {
-        app.pluginManager.activePlatforms.filter { $0.canSearch() }
+        app.pluginManager.browsingPlatforms.filter { $0.canSearch() }
     }
 
     private var displayedSongs: [Song] {
@@ -270,7 +270,7 @@ struct ForYouView: View {
             Task { await loadRecommendations(playImmediately: false, append: false) }
         }
         .task {
-            if recommendations.isEmpty && !app.pluginManager.activePlatforms.isEmpty {
+            if recommendations.isEmpty && !app.pluginManager.browsingPlatforms.isEmpty {
                 await loadRecommendations(playImmediately: false, append: false)
             }
         }

@@ -15,6 +15,9 @@ final class PluginManager {
     private(set) var pluginStatuses: [String: PluginRuntimeStatus] = [:]
     private(set) var lxStatuses: [String: PluginRuntimeStatus] = [:]
     private(set) var activePlatforms: [ScriptPlatform] = []
+    /// 排除「仅用于匹配」后的前端浏览平台（供首页 / 推荐 / 搜索使用）
+    private(set) var browsingPlatforms: [ScriptPlatform] = []
+    private(set) var matchOnlySourceIds = Set<String>()
     private(set) var pluginSources: [String] = []
     private(set) var availableUpdates: [PluginUpdateInfo] = []
     private(set) var checkingUpdates: Bool = false
@@ -50,6 +53,22 @@ final class PluginManager {
         self.installedPlugins = prefs.loadPlugins()
         self.installedLxScripts = prefs.loadLxScripts()
         self.pluginSources = prefs.pluginSources
+        self.matchOnlySourceIds = Set(prefs.matchOnlySourceIds)
+    }
+
+    func isSourceMatchOnly(_ sourceId: String) -> Bool {
+        matchOnlySourceIds.contains(sourceId)
+    }
+
+    @MainActor
+    func setSourceMatchOnly(_ sourceId: String, matchOnly: Bool) {
+        if matchOnly {
+            matchOnlySourceIds.insert(sourceId)
+        } else {
+            matchOnlySourceIds.remove(sourceId)
+        }
+        prefs.matchOnlySourceIds = Array(matchOnlySourceIds).sorted()
+        rebuildPlatforms()
     }
 
     var activePluginCount: Int { pluginRuntimes.values.filter(\.isActive).count }
@@ -451,6 +470,7 @@ final class PluginManager {
             return a.sourceId < b.sourceId
         }
         activePlatforms = list
+        browsingPlatforms = list.filter { !matchOnlySourceIds.contains($0.sourceId) }
         revision += 1
     }
 

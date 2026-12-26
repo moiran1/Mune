@@ -23,6 +23,7 @@ final class PlayerUIState {
     var desiredQuality: AudioQuality = .lossless
     var sourceMode: SourceSelectionMode = .auto
     var activeSourceLabel: String = ""
+    var activeFormatBadge: String = ""
     var activeIsTrial: Bool = false
     var errorMessage: String = ""
     var currentLyrics: LyricsData? = nil
@@ -61,6 +62,7 @@ final class PlayerController {
     private var itemStallObserver: NSObjectProtocol?
     private var lyricTimer: Timer?
     private var sleepTimer: Timer?
+    private var fadeTask: Task<Void, Never>?
     private var lyricClock = LyricClock()
 
     private var loadGeneration: Int = 0
@@ -383,6 +385,7 @@ final class PlayerController {
                 self.wholeFileFallbackAttempted = false
                 self.cdnFailoverAttempted = false
                 self.ui.activeSourceLabel = stream.sourceLabel
+                self.ui.activeFormatBadge = stream.format
                 self.ui.activeIsTrial = stream.isTrial
                 self.ui.status = .loading
                 if stream.isTrial {
@@ -456,6 +459,7 @@ final class PlayerController {
         ui.status = .loading
         ui.errorMessage = ""
         ui.activeSourceLabel = ""
+        ui.activeFormatBadge = ""
         ui.activeIsTrial = false
         progress.positionMs = seekToMs
         progress.durationMs = song.durationMs
@@ -531,6 +535,7 @@ final class PlayerController {
             await MainActor.run {
                 guard self.loadGeneration == gen else { return }
                 self.ui.activeSourceLabel = stream.sourceLabel
+                self.ui.activeFormatBadge = stream.format
                 self.ui.activeIsTrial = stream.isTrial
                 if stream.isTrial {
                     self.onToast("暂无完整音源，当前为试听片段，可点击右上角换源")
@@ -795,12 +800,41 @@ final class PlayerController {
             performSerialSeek(player: p, targetMs: seekToMs)
         }
         if autoPlay {
-            p.play()
-            p.rate = ui.playbackSpeed
-            ui.status = .loading
+            let fadeSec = prefs.crossfadeDurationSec
+            if fadeSec > 0.2 {
+                p.volume = 0.0
+                p.play()
+                p.rate = ui.playbackSpeed
+                ui.status = .loading
+                fadeTask?.cancel()
+                fadeTask = Task { @MainActor [weak self, weak p] in
+                    let steps = 16
+                    let stepNs = UInt64((fadeSec / Double(steps)) * 1_000_000_000)
+                    for i in 1...steps {
+                        try? await Task.sleep(nanoseconds: stepNs)
+                        guard !Task.isCancelled, let p = p, self?.player === p else { return }
+                        p.volume = Float(i) / Float(steps)
+                    }
+                    p?.volume = 1.0
+                }
+            } else {
+                p.volume = 1.0
+                p.play()
+                p.rate = ui.playbackSpeed
+                ui.status = .loading
+            }
         } else {
             ui.status = .paused
         }
+        PiPLyricController.shared.syncState(
+            title: song.title,
+            artist: song.artistText,
+            lines: ui.lyricLines,
+            positionMs: progress.lyricPositionMs,
+            durationMs: max(progress.durationMs, song.durationMs),
+            isPlaying: ui.isPlaying,
+            showTranslation: prefs.showLyricTranslation
+        )
         updateNowPlayingInfo()
     }
 
@@ -848,15 +882,35 @@ final class PlayerController {
     }
 
     private func loadLyricsAsync(for song: Song, generation gen: Int) {
+        // 先并发尝试拉取社区精校 AMLL TTML 逐字歌词，若命中且含逐字时间轴则自动升级
+        Task { [weak self] in
+            guard let self = self else { return }
+            if let amll = await AMLLLyricsClient.fetchLyrics(for: song), !amll.lines.isEmpty {
+                let hasWords = amll.lines.contains { !$0.words.isEmpty }
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    let currentHasWords = self.ui.lyricLines.contains { !$0.words.isEmpty }
+                    if self.ui.lyricLines.isEmpty || (hasWords && !currentHasWords) {
+                        self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: amll)
+                        self.ui.currentLyrics = amll
+                        self.ui.lyricLines = amll.lines
+                    }
+                }
+            }
+        }
+
         Task { [weak self] in
             guard let self = self else { return }
             if let plat = self.pluginManager.platform(for: song.provider),
                let lrc = await plat.getLyrics(song), !lrc.lines.isEmpty {
-                self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
                 await MainActor.run {
                     guard self.loadGeneration == gen else { return }
-                    self.ui.currentLyrics = lrc
-                    self.ui.lyricLines = lrc.lines
+                    let currentHasTTMLWords = (self.ui.currentLyrics?.ttml.isEmpty == false) && self.ui.lyricLines.contains { !$0.words.isEmpty }
+                    if !currentHasTTMLWords {
+                        self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
+                        self.ui.currentLyrics = lrc
+                        self.ui.lyricLines = lrc.lines
+                    }
                 }
                 return
             }
@@ -911,6 +965,36 @@ final class PlayerController {
                 }
             }
         }
+    }
+
+    /// 跨平台切换评论来源（先复用 10 分钟同曲匹配缓存，未命中则短超时搜索）。
+    func loadComments(for song: Song, onProvider providerId: String) async -> ([SongComment], [SongComment]) {
+        guard let plat = pluginManager.platform(for: providerId),
+              plat.hasMember("coda.comments@1", "getComments") else {
+            return ([], [])
+        }
+        let target: Song
+        if song.provider == providerId {
+            target = song
+        } else if let cached = sourceSwitcher.getCachedMatch(sourceId: providerId, songKey: song.stableKey) {
+            target = cached
+        } else if plat.canSearch() {
+            let query = "\(song.title) \(song.artists.first?.name ?? "")".trimmingCharacters(in: .whitespaces)
+            let hits = await plat.searchSongs(query, limit: 5)
+            guard let best = hits.max(by: { SourceSwitcher.scoreCandidateMatch(reference: song, candidate: $0) < SourceSwitcher.scoreCandidateMatch(reference: song, candidate: $1) }),
+                  SourceSwitcher.scoreCandidateMatch(reference: song, candidate: best) >= 75 else {
+                return ([], [])
+            }
+            sourceSwitcher.putCachedMatch(sourceId: providerId, songKey: song.stableKey, matched: best)
+            target = best
+        } else {
+            return ([], [])
+        }
+        return await plat.getComments(target)
+    }
+
+    func availableCommentProviders() -> [ScriptPlatform] {
+        pluginManager.activePlatforms.filter { $0.hasMember("coda.comments@1", "getComments") }
     }
 
     private func prefetchNextTrack() {

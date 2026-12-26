@@ -51,6 +51,7 @@ final class AppRuntime {
     var showLyricTranslation: Bool
     var showLyricRomanization: Bool
     var vinylMode: Bool
+    var crossfadeDurationSec: Double
 
     private var bootStarted = false
     private var toastTask: Task<Void, Never>?
@@ -70,6 +71,7 @@ final class AppRuntime {
         self.showLyricTranslation = p.showLyricTranslation
         self.showLyricRomanization = p.showLyricRomanization
         self.vinylMode = p.vinylMode
+        self.crossfadeDurationSec = p.crossfadeDurationSec
 
         self.accounts = p.loadAccounts()
         self.likedSongs = p.loadLikedSongs()
@@ -383,6 +385,12 @@ final class AppRuntime {
     func toggleVinylMode() {
         vinylMode.toggle()
         prefs.vinylMode = vinylMode
+    }
+
+    func updateCrossfadeDuration(_ sec: Double) {
+        let clamped = max(0, min(8.0, sec))
+        crossfadeDurationSec = clamped
+        prefs.crossfadeDurationSec = clamped
     }
 
     // MARK: - Accounts

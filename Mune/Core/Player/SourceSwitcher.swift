@@ -140,8 +140,12 @@ final class SourceSwitcher: @unchecked Sendable {
                         timeoutSec: 3.0
                     )
                     if !probe.isTrialOrIncomplete {
-                        putCachedStream(songKey: song.stableKey, quality: quality, stream: stream)
-                        return stream
+                        var verified = stream
+                        if let badge = probe.detectedFormatBadge {
+                            verified.format = badge
+                        }
+                        putCachedStream(songKey: song.stableKey, quality: quality, stream: verified)
+                        return verified
                     } else if probe.reason.contains("过小"), previewFallback == nil {
                         var fb = stream
                         fb.isTrial = true
@@ -218,8 +222,12 @@ final class SourceSwitcher: @unchecked Sendable {
                     timeoutSec: 3.0
                 )
                 if !probe.isTrialOrIncomplete {
-                    putCachedStream(songKey: song.stableKey, quality: quality, stream: stream)
-                    return stream
+                    var verified = stream
+                    if let badge = probe.detectedFormatBadge {
+                        verified.format = badge
+                    }
+                    putCachedStream(songKey: song.stableKey, quality: quality, stream: verified)
+                    return verified
                 }
             }
         }
@@ -318,7 +326,8 @@ final class SourceSwitcher: @unchecked Sendable {
                     headers: headers,
                     sourceLabel: sourceLabel,
                     quality: qToken,
-                    isLx: true
+                    isLx: true,
+                    format: probe.detectedFormatBadge ?? ""
                 )
             }
             pluginManager.markLxResolveResult(lx.id, ok: false, detail: "未返回有效完整地址")
@@ -418,7 +427,8 @@ final class SourceSwitcher: @unchecked Sendable {
                         headers: headers,
                         sourceLabel: candidate.sourceLabel,
                         quality: qToken,
-                        isLx: true
+                        isLx: true,
+                        format: probe.detectedFormatBadge ?? ""
                     )
                     return .success(stream)
                 } catch {

@@ -4,93 +4,101 @@ import UIKit
 struct FluidAmbientBackground: View {
     let coverUrl: String?
     let fallbackAccent: Color
+    var isPlaying: Bool = true
 
     @State private var loadedImage: UIImage? = nil
+    @State private var extracted: ArtworkPaletteColors = .fallback
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
 
-            ZStack {
-                // 明亮通透的流光底色，贴近 Coda 原版视觉
-                LinearGradient(
-                    colors: [Color(hex: 0x232531), Color(hex: 0x1A1C27), Color(hex: 0x12131A)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .frame(width: w, height: h)
+            TimelineView(.animation(minimumInterval: 1.0 / 18.0, paused: !isPlaying)) { timeline in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let driftX1 = CGFloat(sin(t * 0.26)) * w * 0.14
+                let driftY1 = CGFloat(cos(t * 0.22)) * h * 0.10
+                let driftX2 = CGFloat(cos(t * 0.19)) * w * 0.18
+                let driftY2 = CGFloat(sin(t * 0.24)) * h * 0.12
 
-                if let img = loadedImage {
-                    // 双层错位高斯模糊封面，营造柔亮流动光感
-                    Image(uiImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: w, height: h)
-                        .scaleEffect(1.52)
-                        .blur(radius: 75)
-                        .saturation(1.38)
-                        .opacity(0.76)
-                        .clipped()
+                ZStack {
+                    LinearGradient(
+                        colors: [extracted.primary, extracted.secondary, Color(hex: 0x11131B)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: w, height: h)
 
-                    Image(uiImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: w, height: h)
-                        .scaleEffect(1.25)
-                        .offset(x: -w * 0.14, y: -h * 0.10)
+                    // 三层封面主色呼吸光斑
+                    Circle()
+                        .fill(extracted.accent.opacity(0.45))
+                        .frame(width: w * 0.95, height: w * 0.95)
+                        .offset(x: -w * 0.22 + driftX1, y: -h * 0.20 + driftY1)
                         .blur(radius: 90)
-                        .saturation(1.45)
-                        .opacity(0.45)
-                        .blendMode(.screen)
-                        .clipped()
-                } else {
-                    Circle()
-                        .fill(fallbackAccent.opacity(0.42))
-                        .frame(width: min(w, 380), height: min(w, 380))
-                        .blur(radius: 95)
-                        .offset(x: -w * 0.16, y: -h * 0.18)
 
                     Circle()
-                        .fill(Color(hex: 0x5B6CFF).opacity(0.28))
-                        .frame(width: min(w, 340), height: min(w, 340))
+                        .fill(extracted.primary.opacity(0.55))
+                        .frame(width: w * 0.90, height: w * 0.90)
+                        .offset(x: w * 0.24 + driftX2, y: h * 0.14 + driftY2)
                         .blur(radius: 95)
-                        .offset(x: w * 0.22, y: h * 0.16)
+
+                    if let img = loadedImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: w, height: h)
+                            .scaleEffect(1.48)
+                            .blur(radius: 78)
+                            .saturation(1.36)
+                            .opacity(0.58)
+                            .clipped()
+                    } else {
+                        Circle()
+                            .fill(fallbackAccent.opacity(0.35))
+                            .frame(width: min(w, 360), height: min(w, 360))
+                            .blur(radius: 95)
+                            .offset(x: -w * 0.16, y: -h * 0.18)
+                    }
+
+                    // 轻量通透暗角，保障白字高可读性
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.16),
+                            Color.black.opacity(0.28),
+                            Color.black.opacity(0.52)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(width: w, height: h)
                 }
-
-                // 轻量通透暗角，保留高光并保障白字可读性
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.18),
-                        Color.black.opacity(0.28),
-                        Color.black.opacity(0.50)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
                 .frame(width: w, height: h)
+                .clipped()
             }
-            .frame(width: w, height: h)
-            .clipped()
         }
         .ignoresSafeArea()
         .task(id: coverUrl ?? "") {
             guard let raw = coverUrl, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 withAnimation(.easeInOut(duration: 0.45)) {
                     loadedImage = nil
+                    extracted = .fallback
                 }
                 return
             }
             if let mem = MuneImageCache.shared.cachedMemoryImage(for: raw, targetPixelSize: 320) {
+                let pal = ArtworkColorExtractor.extract(from: mem, cacheKey: raw)
                 withAnimation(.easeInOut(duration: 0.5)) {
                     loadedImage = mem
+                    extracted = pal
                 }
                 return
             }
             let img = await MuneImageCache.shared.image(for: raw, targetPixelSize: 320)
             guard !Task.isCancelled, let img = img else { return }
-            withAnimation(.easeInOut(duration: 0.6)) {
+            let pal = ArtworkColorExtractor.extract(from: img, cacheKey: raw)
+            withAnimation(.easeInOut(duration: 0.65)) {
                 loadedImage = img
+                extracted = pal
             }
         }
     }

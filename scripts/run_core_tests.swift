@@ -356,6 +356,61 @@ struct CoreTestRunner {
         let smart = SourceSwitcher.buildSmartRecommendations(byPlatform: ["qq": [candA]], directCandidates: [candB], platformOrder: ["qq"])
         check(smart.map(\.id) == ["b", "a"], "SourceSwitcher 智能推荐按就绪度优先排序")
 
+        // 9. v0.4.0 新增能力测试：TTML 逐字歌词解析、AMLL 映射、歌词降噪、FLAC 真音质头、新偏好持久化
+        check(TTMLParser.parseTimeMs("01:02.350") == 62_350, "TTML 时间解析 MM:SS.mmm")
+        check(TTMLParser.parseTimeMs("00:01:05.500") == 65_500, "TTML 时间解析 HH:MM:SS.mmm")
+        check(TTMLParser.parseTimeMs("12.5s") == 12_500, "TTML 时间解析 秒后缀")
+        check(TTMLParser.parseTimeMs("4500ms") == 4_500, "TTML 时间解析 毫秒后缀")
+        let sampleTTML = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000" ttm:agent="v1">
+              <span begin="00:01.000" end="00:02.000">Hel</span><span begin="00:02.000" end="00:03.000">lo</span>
+              <span ttm:role="x-translation">你好</span>
+              <span ttm:role="x-roman">ni hao</span>
+            </p>
+            <p begin="00:05.000" end="00:08.000" ttm:agent="v2">World</p>
+          </div></body>
+        </tt>
+        """
+        let ttmlLines = TTMLParser.parse(sampleTTML)
+        check(ttmlLines.count == 2, "TTML 行数解析")
+        check(ttmlLines.first?.words.count == 2 && ttmlLines.first?.text == "Hello", "TTML 逐字 span 解析")
+        check(ttmlLines.first?.translation == "你好" && ttmlLines.first?.romanization == "ni hao", "TTML 译文与罗马音解析")
+        check(ttmlLines.first?.isOppositeAgent == false && ttmlLines.last?.isOppositeAgent == true, "TTML 对唱声部识别")
+        check(AMLLLyricsClient.folder(for: "netease") == "ncm-lyrics" && AMLLLyricsClient.folder(for: "qq") == "qq-lyrics" && AMLLLyricsClient.folder(for: "apple") == "am-lyrics", "AMLL 平台目录映射")
+        check(LyricParser.isMetadataNoiseLine("作词：方文山") && LyricParser.isMetadataNoiseLine("Composer: Jay Chou") && !LyricParser.isMetadataNoiseLine("天青色等烟雨"), "歌词元数据噪音行识别")
+        let noisyLines = [
+            TimedLyricLine(startMs: 0, text: "作词：方文山"),
+            TimedLyricLine(startMs: 1000, text: "作曲：周杰伦"),
+            TimedLyricLine(startMs: 5000, text: "素胚勾勒出青花笔锋浓转淡"),
+            TimedLyricLine(startMs: 9000, text: "瓶身描绘的牡丹一如你初妆"),
+            TimedLyricLine(startMs: 13000, text: "冉冉檀香透过窗心事我了然")
+        ]
+        check(LyricParser.filterNoiseLines(noisyLines).count == 3, "歌词过滤作词作曲保留正文")
+
+        func makeFlacHeader(sampleRate: Int, bitDepth: Int, channels: Int) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 42)
+            bytes[0] = 0x66; bytes[1] = 0x4C; bytes[2] = 0x61; bytes[3] = 0x43 // fLaC
+            bytes[4] = 0x00; bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 34
+            let packed = (UInt64(sampleRate) << 44) | (UInt64(channels - 1) << 41) | (UInt64(bitDepth - 1) << 36)
+            for i in 0..<8 {
+                bytes[18 + i] = UInt8((packed >> (56 - i * 8)) & 0xFF)
+            }
+            return Data(bytes)
+        }
+        let hiResFlac = AudioStreamValidator.parseFlacHeader(makeFlacHeader(sampleRate: 96_000, bitDepth: 24, channels: 2))
+        let cdFlac = AudioStreamValidator.parseFlacHeader(makeFlacHeader(sampleRate: 44_100, bitDepth: 16, channels: 2))
+        check(hiResFlac?.isHiRes == true && hiResFlac?.badgeText == "24bit/96kHz", "FLAC Hi-Res 头探测 24bit/96kHz")
+        check(cdFlac?.isHiRes == false && cdFlac?.badgeText == "16bit/44.1kHz", "FLAC CD 头探测 16bit/44.1kHz")
+        check(AudioStreamValidator.parseFlacHeader(Data([0x49, 0x44, 0x33])) == nil, "FLAC 非法头返回 nil")
+
+        let prefSuite = UserDefaults(suiteName: "com.moiran.mune.cli.v040.\(UUID().uuidString)")!
+        let prefV4 = AppPreferences(defaults: prefSuite)
+        prefV4.matchOnlySourceIds = ["qq", "kuwo"]
+        prefV4.crossfadeDurationSec = 3.0
+        check(prefV4.matchOnlySourceIds == ["qq", "kuwo"] && prefV4.crossfadeDurationSec == 3.0, "v0.4.0 偏好 matchOnly/crossfade 持久化")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

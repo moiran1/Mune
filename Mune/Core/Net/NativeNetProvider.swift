@@ -228,10 +228,20 @@ final class NativeNetProvider: @unchecked Sendable {
             if check.isTrialOrIncomplete {
                 return check
             }
+            var detectedBadge: String? = nil
             if (200...299).contains(http.statusCode) {
                 NeteaseCDNHost.markReachable(targetUrl)
+                var header = Data()
+                header.reserveCapacity(42)
+                for try await b in bytes {
+                    header.append(b)
+                    if header.count == 42 { break }
+                }
+                if let flac = AudioStreamValidator.parseFlacHeader(header) {
+                    detectedBadge = flac.badgeText
+                }
             }
-            return .ok
+            return StreamValidationResult(isTrialOrIncomplete: false, reason: "", detectedFormatBadge: detectedBadge)
         } catch {
             // 超时或断流不直接误杀，交给后续播放器/CDN 容灾处理
             return .ok

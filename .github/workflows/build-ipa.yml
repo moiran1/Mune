@@ -13,9 +13,9 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "Release 标签（默认 v0.3.0）"
+        description: "Release 标签（默认 v0.4.0）"
         required: false
-        default: "v0.3.0"
+        default: "v0.4.0"
         type: string
       release_notes:
         description: "自定义 Release 说明（留空则自动从 CHANGELOG.md 提取）"
@@ -115,6 +115,8 @@ jobs:
             Mune/Core/App/ListeningStatsStore.swift \
             Mune/Core/App/LocalTasteRecommender.swift \
             Mune/Core/Player/LyricParser.swift \
+            Mune/Core/Player/TTMLParser.swift \
+            Mune/Core/Player/AMLLLyricsClient.swift \
             Mune/Core/Player/LyricClock.swift \
             Mune/Core/Player/PlaybackSliderMath.swift \
             Mune/Core/Player/AudioCacheManager.swift \
@@ -160,6 +162,21 @@ jobs:
           test -f dist/Payload/Mune.app/plugin_preload.js
           test -f dist/Payload/Mune.app/lx_preload.js
           test -f dist/Payload/Mune.app/Mune
+          echo "=== 校验编译后 Info.plist 关键字段 ==="
+          plutil -convert json -o - dist/Payload/Mune.app/Info.plist | python3 -c '
+          import json, sys
+          info = json.load(sys.stdin)
+          print("CFBundleShortVersionString:", info.get("CFBundleShortVersionString"))
+          print("CFBundleVersion:", info.get("CFBundleVersion"))
+          assert "UILaunchScreen" in info, "Missing UILaunchScreen!"
+          assert "audio" in info.get("UIBackgroundModes", []), "Missing UIBackgroundModes audio!"
+          assert info.get("UIFileSharingEnabled") is True, "Missing UIFileSharingEnabled!"
+          assert info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads") is True, "Missing NSAllowsArbitraryLoads!"
+          assert len(info.get("UTExportedTypeDeclarations", [])) > 0, "Missing UTExportedTypeDeclarations!"
+          ver = info.get("CFBundleShortVersionString")
+          assert ver == "0.4.0", f"Unexpected version: {ver}"
+          print("Compiled Info.plist checks PASSED!")
+          '
           (cd dist && zip -qry Mune-unsigned.ipa Payload)
           rm -rf dist/Payload
           ls -lh dist/Mune-unsigned.ipa
@@ -180,7 +197,7 @@ jobs:
           RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
         run: |
           set -e
-          TAG="${RELEASE_TAG:-v0.3.0}"
+          TAG="${RELEASE_TAG:-v0.4.0}"
           NOTES_FILE="/tmp/release-notes.md"
           if [ -n "$RELEASE_NOTES_INPUT" ]; then
             printf '%s\n' "$RELEASE_NOTES_INPUT" > "$NOTES_FILE"

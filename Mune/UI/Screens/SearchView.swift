@@ -15,7 +15,7 @@ struct SearchView: View {
     @Environment(\.munePalette) private var palette
 
     var body: some View {
-        let platforms = app.pluginManager.activePlatforms.filter { $0.canSearch() }
+        let platforms = app.pluginManager.browsingPlatforms.filter { $0.canSearch() }
         let hideBadge = platformFilter != "all"
 
         VStack(spacing: 10) {
@@ -208,8 +208,8 @@ struct SearchView: View {
 
         app.addSearchHistory(kw)
         let targets = platformFilter == "all"
-            ? app.pluginManager.activePlatforms.filter { $0.canSearch() }
-            : app.pluginManager.activePlatforms.filter { $0.sourceId == platformFilter }
+            ? app.pluginManager.browsingPlatforms.filter { $0.canSearch() }
+            : app.pluginManager.browsingPlatforms.filter { $0.sourceId == platformFilter }
         guard !targets.isEmpty else {
             app.showToast("请先在「设置」中导入并启用插件")
             return

@@ -396,6 +396,26 @@ struct SettingsView: View {
                     get: { app.vinylMode },
                     set: { _ in app.toggleVinylMode() }
                 ))
+                Picker("切歌淡入淡出", selection: Binding(
+                    get: { app.crossfadeDurationSec },
+                    set: { app.updateCrossfadeDuration($0) }
+                )) {
+                    Text("关闭").tag(0.0)
+                    Text("1.5 秒").tag(1.5)
+                    Text("3 秒").tag(3.0)
+                    Text("5 秒").tag(5.0)
+                }
+                Button {
+                    PiPLyricController.shared.toggle(player: app.player, showTranslation: app.showLyricTranslation)
+                } label: {
+                    HStack {
+                        Label("桌面悬浮歌词（画中画）", systemImage: PiPLyricController.shared.isActive ? "pip.exit" : "pip.enter")
+                        Spacer()
+                        Text(PiPLyricController.shared.isActive ? "运行中" : "开启")
+                            .font(.caption)
+                            .foregroundStyle(PiPLyricController.shared.isActive ? Color.green : Color.secondary)
+                    }
+                }
             }
             Section("主题与导航") {
                 Picker("主题配色", selection: Binding(
@@ -730,6 +750,26 @@ struct SettingsView: View {
                         if !st.message.isEmpty && st.state == .error {
                             Text(st.message).font(.caption2).foregroundStyle(.red)
                         }
+                        if rec.enabled && !rec.manifest.sources.isEmpty {
+                            ForEach(rec.manifest.sources, id: \.id) { decl in
+                                let matchOnly = pm.isSourceMatchOnly(decl.id)
+                                HStack {
+                                    Text(decl.name.isEmpty ? PlatformBrandHelper.displayName(for: decl.id) : decl.name)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Picker("", selection: Binding(
+                                        get: { matchOnly ? 1 : 0 },
+                                        set: { val in pm.setSourceMatchOnly(decl.id, matchOnly: val == 1) }
+                                    )) {
+                                        Text("完整启用").tag(0)
+                                        Text("仅匹配").tag(1)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .frame(width: 150)
+                                }
+                            }
+                        }
                     }
                     .swipeActions {
                         Button("删除", role: .destructive) { pm.removePlugin(rec.manifest.id) }
@@ -884,6 +924,22 @@ struct SettingsView: View {
             Section("诊断与关于") {
                 Button("查看诊断日志（\(app.logs.count)）") {
                     showLogs = true
+                }
+                Button {
+                    UIPasteboard.general.string = "https://raw.githubusercontent.com/moiran1/Mune/main/altstore-source.json"
+                    app.showToast("已复制 SideStore / AltStore 订阅源地址")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("SideStore / AltStore 自动更新源")
+                            Spacer()
+                            Image(systemName: "doc.on.doc").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("https://raw.githubusercontent.com/moiran1/Mune/main/altstore-source.json")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 HStack {
                     Text("应用版本")
