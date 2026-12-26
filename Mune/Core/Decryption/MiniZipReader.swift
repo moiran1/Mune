@@ -2,6 +2,9 @@ import Foundation
 
 /// 轻量纯 Swift ZIP 解析器，专用于解压 `.codaplugin` 插件包（支持 STORE 与 DEFLATE）。
 enum MiniZipReader {
+    static let maxEntries = 200
+    static let maxTotalUncompressedBytes = 50 * 1024 * 1024
+
     enum ZipError: LocalizedError {
         case invalidArchive(String)
         case unsupportedCompression(UInt16)
@@ -36,9 +39,13 @@ enum MiniZipReader {
         }
 
         let entryCount = Int(readU16(bytes, eocdOffset + 10))
+        guard entryCount <= Self.maxEntries else {
+            throw ZipError.invalidArchive("压缩包条目过多（\(entryCount) > \(Self.maxEntries)）")
+        }
         let cdOffset = Int(readU32(bytes, eocdOffset + 16))
         var cursor = cdOffset
         var result: [String: Data] = [:]
+        var totalUncompressedBytes = 0
 
         for _ in 0..<entryCount {
             guard cursor + 46 <= bytes.count,
@@ -48,6 +55,10 @@ enum MiniZipReader {
             }
             let method = readU16(bytes, cursor + 10)
             let compressedSize = Int(readU32(bytes, cursor + 20))
+            let uncompressedSize = Int(readU32(bytes, cursor + 24))
+            if uncompressedSize > Self.maxTotalUncompressedBytes {
+                throw ZipError.invalidArchive("单个条目解压体积超出上限")
+            }
             let nameLen = Int(readU16(bytes, cursor + 28))
             let extraLen = Int(readU16(bytes, cursor + 30))
             let commentLen = Int(readU16(bytes, cursor + 32))
@@ -69,14 +80,20 @@ enum MiniZipReader {
             guard dataStart + compressedSize <= bytes.count else { continue }
             let payload = Data(bytes[dataStart..<(dataStart + compressedSize)])
 
+            let extracted: Data
             switch method {
             case 0: // STORE
-                result[name] = payload
+                extracted = payload
             case 8: // DEFLATE (raw)
-                result[name] = try HostCrypto.inflate(payload, format: "raw")
+                extracted = try HostCrypto.inflate(payload, format: "raw")
             default:
                 throw ZipError.unsupportedCompression(method)
             }
+            totalUncompressedBytes += extracted.count
+            guard totalUncompressedBytes <= Self.maxTotalUncompressedBytes else {
+                throw ZipError.invalidArchive("压缩包总解压体积超出 50MB 上限")
+            }
+            result[name] = extracted
         }
         return result
     }

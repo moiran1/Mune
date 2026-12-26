@@ -502,6 +502,7 @@ private struct LyricScrollView: View {
                         }
                         ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                             let isActive = idx == activeIdx
+                            let isPastLineEnd = isActive && progress.lyricPositionMs > line.endMs + 400
                             let isOpposite = line.isOppositeAgent
                             let hAlign: HorizontalAlignment = isOpposite ? .trailing : .leading
                             let tAlign: TextAlignment = isOpposite ? .trailing : .leading
@@ -514,30 +515,31 @@ private struct LyricScrollView: View {
                                     if isActive && !line.words.isEmpty {
                                         Text(buildWordHighlight(line: line, positionMs: progress.lyricPositionMs))
                                             .font(.system(size: 26, weight: .bold))
+                                            .opacity(isPastLineEnd ? 0.56 : 1.0)
                                             .multilineTextAlignment(tAlign)
-                                            .shadow(color: .white.opacity(0.32), radius: 9)
+                                            .shadow(color: isPastLineEnd ? .clear : .white.opacity(0.32), radius: isPastLineEnd ? 0 : 9)
                                     } else {
                                         Text(line.text)
                                             .font(.system(size: isActive ? 26 : 19, weight: isActive ? .bold : .semibold))
-                                            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.38))
+                                            .foregroundStyle(isActive ? Color.white.opacity(isPastLineEnd ? 0.52 : 1.0) : Color.white.opacity(0.38))
                                             .multilineTextAlignment(tAlign)
-                                            .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 8 : 0)
+                                            .shadow(color: (isActive && !isPastLineEnd) ? .white.opacity(0.24) : .clear, radius: (isActive && !isPastLineEnd) ? 8 : 0)
                                     }
                                     if showRomanization, let roma = line.romanization, !roma.isEmpty {
                                         Text(roma)
                                             .font(.caption)
-                                            .foregroundStyle(isActive ? Color.white.opacity(0.75) : Color.white.opacity(0.30))
+                                            .foregroundStyle(isActive ? Color.white.opacity(isPastLineEnd ? 0.45 : 0.75) : Color.white.opacity(0.30))
                                             .multilineTextAlignment(tAlign)
                                     }
                                     if showTranslation, let trans = line.translation, !trans.isEmpty {
                                         Text(trans)
                                             .font(.system(size: isActive ? 15 : 13.5, weight: .medium))
-                                            .foregroundStyle(isActive ? Color.white.opacity(0.84) : Color.white.opacity(0.34))
+                                            .foregroundStyle(isActive ? Color.white.opacity(isPastLineEnd ? 0.50 : 0.84) : Color.white.opacity(0.34))
                                             .multilineTextAlignment(tAlign)
                                     }
-                                    // 间奏呼吸等待点（与下一句间隔 > 6s 且当前句已结束）
+                                    // 间奏呼吸等待点（与下一句间隔 > 4s 且当前句已结束）
                                     if idx + 1 < lines.count,
-                                       lines[idx + 1].startMs - line.endMs > 6_000,
+                                       lines[idx + 1].startMs - line.endMs > 4_000,
                                        progress.lyricPositionMs >= line.endMs,
                                        progress.lyricPositionMs < lines[idx + 1].startMs - 500 {
                                         InterludeDotsView(isActive: true)
@@ -813,7 +815,7 @@ private struct LyricSettingsSheet: View {
                         Button("-0.1s") { app.adjustLyricOffset(deltaMs: -100) }
                             .buttonStyle(.bordered)
                         Spacer()
-                        Text(String(format: "%+.1fs", Double(app.lyricOffsetMs) / 1000.0))
+                        Text(String(format: "%+.1fs", Double(app.activeLyricOffsetMs()) / 1000.0))
                             .font(.headline.monospacedDigit())
                         Spacer()
                         Button("+0.1s") { app.adjustLyricOffset(deltaMs: 100) }

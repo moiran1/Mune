@@ -1113,6 +1113,8 @@ struct LoginModal: View {
     @State private var qrImage: UIImage? = nil
     @State private var qrKey: String? = nil
     @State private var selectedChannelId: String = ""
+    @State private var activeQrChannelId: String? = nil
+    @State private var qrCreateTask: Task<Void, Never>? = nil
     @State private var pollTask: Task<Void, Never>? = nil
     @State private var showSmsMode = false
     @State private var phoneInput = ""
@@ -1141,7 +1143,7 @@ struct LoginModal: View {
                     .pickerStyle(.segmented)
                     .onChange(of: selectedChannelId) { _, newId in
                         if let plat = plat, plat.hasMember("auth@1", "createQr"), !newId.isEmpty {
-                            startQr(plat, channelId: newId)
+                            startQr(plat, channelId: newId, force: false)
                         }
                     }
                 }
@@ -1203,7 +1205,7 @@ struct LoginModal: View {
                         Button(qrImage == nil ? "获取二维码" : "刷新二维码") {
                             showSmsMode = false
                             let chId = selectedChannelId.isEmpty ? channels.first?.id : selectedChannelId
-                            startQr(plat!, channelId: chId)
+                            startQr(plat!, channelId: chId, force: true)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
@@ -1237,7 +1239,7 @@ struct LoginModal: View {
                     selectedChannelId = first.id
                 }
                 if plat.hasMember("auth@1", "createQr") {
-                    startQr(plat, channelId: channels.first?.id)
+                    startQr(plat, channelId: channels.first?.id, force: false)
                 } else if plat.canSmsLogin() {
                     showSmsMode = true
                     statusText = "请输入手机号获取验证码"
@@ -1252,8 +1254,11 @@ struct LoginModal: View {
     }
 
     private func cleanupQr(_ plat: ScriptPlatform?) {
+        qrCreateTask?.cancel()
+        qrCreateTask = nil
         pollTask?.cancel()
         pollTask = nil
+        activeQrChannelId = nil
         if let key = qrKey, !key.isEmpty, let plat = plat {
             qrKey = nil
             Task { await plat.cancelQr(key: key) }
@@ -1347,22 +1352,30 @@ struct LoginModal: View {
         }
     }
 
-    private func startQr(_ plat: ScriptPlatform, channelId: String? = nil) {
+    private func startQr(_ plat: ScriptPlatform, channelId: String? = nil, force: Bool = false) {
+        let normalizedChannel = channelId ?? ""
+        if !force && activeQrChannelId == normalizedChannel && (qrCreateTask != nil || qrLoading || qrImage != nil) {
+            return
+        }
         cleanupQr(plat)
+        activeQrChannelId = normalizedChannel
         qrImage = nil
         qrLoading = true
         statusText = "正在获取二维码…"
-        Task {
+        qrCreateTask = Task {
             do {
                 let qr = try await plat.createQr(channel: channelId)
+                if Task.isCancelled { return }
                 guard let img = Self.renderQrImage(from: qr) else {
                     await MainActor.run {
+                        self.qrCreateTask = nil
                         self.qrLoading = false
                         self.statusText = "二维码生成失败（插件未提供有效 url 或 imageBase64）"
                     }
                     return
                 }
                 await MainActor.run {
+                    self.qrCreateTask = nil
                     self.qrLoading = false
                     self.qrImage = img
                     self.qrKey = qr.key
@@ -1411,7 +1424,9 @@ struct LoginModal: View {
                     }
                 }
             } catch {
+                if Task.isCancelled { return }
                 await MainActor.run {
+                    self.qrCreateTask = nil
                     self.qrLoading = false
                     self.statusText = "获取二维码失败：\(error.localizedDescription)"
                 }

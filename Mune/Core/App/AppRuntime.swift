@@ -364,14 +364,21 @@ final class AppRuntime {
         AudioCacheManager.shared.setLimitMb(mb)
     }
 
+    func activeLyricOffsetMs() -> Int64 {
+        prefs.lyricOffsetMs(for: player.ui.currentSong?.stableKey)
+    }
+
     func adjustLyricOffset(deltaMs: Int64) {
-        lyricOffsetMs = max(-10_000, min(10_000, lyricOffsetMs + deltaMs))
-        prefs.lyricOffsetMs = lyricOffsetMs
+        let key = player.ui.currentSong?.stableKey
+        let next = max(-10_000, min(10_000, prefs.lyricOffsetMs(for: key) + deltaMs))
+        prefs.setLyricOffsetMs(next, for: key)
+        lyricOffsetMs = next
     }
 
     func resetLyricOffset() {
+        let key = player.ui.currentSong?.stableKey
+        prefs.setLyricOffsetMs(0, for: key)
         lyricOffsetMs = 0
-        prefs.lyricOffsetMs = 0
     }
 
     func toggleLyricTranslation() {

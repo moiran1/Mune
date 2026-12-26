@@ -15,6 +15,16 @@ struct UnpackedCodaPlugin: Sendable {
 }
 
 enum PluginManifestValidator {
+    private static let pluginIdRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9._-]{1,64}$")
+
+    static func isValidPluginId(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", !trimmed.contains("..") else { return false }
+        guard let regex = pluginIdRegex else { return false }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return regex.firstMatch(in: trimmed, range: range) != nil
+    }
+
     static func parseManifest(_ rawJson: String) throws -> PluginManifest {
         guard let data = rawJson.data(using: .utf8),
               let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -23,6 +33,9 @@ enum PluginManifestValidator {
         let id = (obj["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
             throw HostCryptoError.invalidInput("plugin.json 缺少 id")
+        }
+        guard isValidPluginId(id) else {
+            throw HostCryptoError.invalidInput("plugin.json 中的 id 非法：\(id)")
         }
         let name = optLocalizedText(obj["name"], fallback: id)
         let version = (obj["version"] as? String ?? "0.1.0").trimmingCharacters(in: .whitespacesAndNewlines)

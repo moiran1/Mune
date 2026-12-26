@@ -12,6 +12,8 @@ struct SearchView: View {
     @State private var albums: [Album] = []
     @State private var artists: [Artist] = []
     @State private var searching = false
+    @State private var searchGeneration = 0
+    @State private var searchTask: Task<Void, Never>? = nil
     @Environment(\.munePalette) private var palette
 
     var body: some View {
@@ -21,10 +23,10 @@ struct SearchView: View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 MuneSearchBar(text: $query, placeholder: "搜索歌曲、歌手、歌单或粘贴分享链接", barHeight: 42) {
-                    Task { await performSearch() }
+                    triggerSearch()
                 }
                 Button("搜索") {
-                    Task { await performSearch() }
+                    triggerSearch()
                 }
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
@@ -77,7 +79,7 @@ struct SearchView: View {
 
                             FlowHistoryGrid(items: app.searchHistory) { word in
                                 query = word
-                                Task { await performSearch() }
+                                triggerSearch()
                             }
                             .padding(.horizontal, 16)
                         } else {
@@ -172,7 +174,7 @@ struct SearchView: View {
         let active = platformFilter == id
         return Button {
             platformFilter = id
-            if !query.isEmpty { Task { await performSearch() } }
+            if !query.isEmpty { triggerSearch() }
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -184,7 +186,16 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func performSearch() async {
+    private func triggerSearch() {
+        searchTask?.cancel()
+        searchGeneration += 1
+        let gen = searchGeneration
+        searchTask = Task {
+            await performSearch(generation: gen)
+        }
+    }
+
+    private func performSearch(generation gen: Int) async {
         let kw = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kw.isEmpty else { return }
 
@@ -239,6 +250,7 @@ struct SearchView: View {
             }
         }
 
+        guard gen == searchGeneration && !Task.isCancelled else { return }
         songs = nextSongs
         playlists = nextPls
         albums = nextAlbs

@@ -484,7 +484,10 @@ enum HostCrypto {
         let clamped = max(0, min(count, 4096))
         guard clamped > 0 else { return Data() }
         var bytes = [UInt8](repeating: 0, count: clamped)
-        _ = SecRandomCopyBytes(kSecRandomDefault, clamped, &bytes)
+        let rc = SecRandomCopyBytes(kSecRandomDefault, clamped, &bytes)
+        guard rc == errSecSuccess else {
+            preconditionFailure("SecRandomCopyBytes 失败：\(rc)")
+        }
         return Data(bytes)
     }
 

@@ -483,6 +483,55 @@ struct CoreTestRunner {
         prefV42.preloadNextAudio = false
         check(prefV42.preloadNextAudio == false, "preloadNextAudio 持久化关闭")
 
+        // 12. v0.4.3 紧急修复与安全/歌词加固测试
+        let v43Kbps320 = AudioStreamValidator.evaluateMetadata(
+            url: "https://a.com/s.mp3", isTrialFlag: false, durationMs: 240_000, bitrate: 320, sizeBytes: 9_600_000, expectedDurationMs: 240_000
+        )
+        check(!v43Kbps320.isTrialOrIncomplete, "AudioStreamValidator 兼容 320kbps 单位不误杀")
+        let v43Flac999 = AudioStreamValidator.evaluateMetadata(
+            url: "https://a.com/s.flac", isTrialFlag: false, durationMs: 240_000, bitrate: 999, sizeBytes: 28_000_000, expectedDurationMs: 240_000
+        )
+        check(!v43Flac999.isTrialOrIncomplete, "AudioStreamValidator 兼容 999kbps 单位不误杀")
+        let v43LowKbps = AudioStreamValidator.evaluateMetadata(
+            url: "https://a.com/s.mp3", isTrialFlag: false, durationMs: 240_000, bitrate: 64, sizeBytes: 1_900_000, expectedDurationMs: 240_000
+        )
+        check(v43LowKbps.isTrialOrIncomplete && v43LowKbps.reason.contains("64kbps"), "AudioStreamValidator 正确拦截 64kbps")
+        let v43SecDur = AudioStreamValidator.evaluateMetadata(
+            url: "https://a.com/s.mp3", isTrialFlag: false, durationMs: 240, bitrate: 320, sizeBytes: 9_600_000, expectedDurationMs: 240_000
+        )
+        check(!v43SecDur.isTrialOrIncomplete, "AudioStreamValidator durationMs 秒数防御换算")
+
+        check(PluginManifestValidator.isValidPluginId("com.example.netease_1"), "合法插件 id 放行")
+        check(!PluginManifestValidator.isValidPluginId("../escape"), "路径穿越插件 id 拦截")
+        check(!PluginManifestValidator.isValidPluginId(".."), "双点插件 id 拦截")
+        check(!PluginManifestValidator.isValidPluginId("bad/id"), "含斜杠插件 id 拦截")
+
+        var manyFiles: [String: Data] = [:]
+        for idx in 0...MiniZipReader.maxEntries {
+            manyFiles["f\(idx).txt"] = Data("x".utf8)
+        }
+        var zipTooManyRejected = false
+        do {
+            _ = try MiniZipReader.readAllEntries(MiniZipReader.makeStoredZip(manyFiles))
+        } catch {
+            zipTooManyRejected = true
+        }
+        check(zipTooManyRejected, "MiniZipReader 拦截超限条目数 (>200)")
+
+        let v43Yrc = LyricParser.parseLyricsData(LyricsData(
+            yrc: "[0,30000](0,500,0)你(500,15000,0)好\n[30000,2000](30000,500,0)再(30500,500,0)见"
+        ))
+        check(v43Yrc.count == 2 && v43Yrc[0].words.last?.durationMs == 6_000, "LyricParser 钳制异常超长单字时长至 6000ms")
+        let v43Lrc = LyricParser.parseLyricsData(LyricsData(
+            lrc: "[00:10.00]短句\n[00:45.00]尾奏前最后一句歌词用来验证软结束时间\n"
+        ))
+        check(v43Lrc.count == 2 && (v43Lrc[0].endMs - v43Lrc[0].startMs) <= 8_000 && (v43Lrc[1].endMs - v43Lrc[1].startMs) <= 8_000, "LyricParser 长间奏/尾奏软结束时间生效")
+
+        prefV42.setLyricOffsetMs(1_200, for: "wy:123")
+        check(prefV42.lyricOffsetMs(for: "wy:123") == 1_200 && prefV42.lyricOffsetMs(for: "wy:456") == 0, "按曲目独立持久化歌词偏移量")
+        prefV42.setLyricOffsetMs(0, for: "wy:123")
+        check(prefV42.lyricOffsetMs(for: "wy:123") == 0, "清除单曲歌词偏移量")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

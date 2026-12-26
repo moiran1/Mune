@@ -298,7 +298,14 @@ final class PluginManager {
 
     func installPluginZipData(_ data: Data, sourceUrl: String = "", accounts: [AccountRecord] = []) async throws -> InstalledPluginRecord {
         let unpacked = try PluginManifestValidator.unpackCodaPlugin(data)
-        let dir = pluginsDir.appendingPathComponent(unpacked.manifest.id, isDirectory: true)
+        guard PluginManifestValidator.isValidPluginId(unpacked.manifest.id) else {
+            throw HostCryptoError.invalidInput("插件 id 不合法：\(unpacked.manifest.id)")
+        }
+        let dir = pluginsDir.appendingPathComponent(unpacked.manifest.id, isDirectory: true).standardizedFileURL
+        let basePrefix = pluginsDir.standardizedFileURL.path + "/"
+        guard dir.path.hasPrefix(basePrefix) else {
+            throw HostCryptoError.invalidInput("插件目录越界：\(unpacked.manifest.id)")
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let scriptFile = dir.appendingPathComponent("main.js")
         let localesFile = dir.appendingPathComponent("locales.json")

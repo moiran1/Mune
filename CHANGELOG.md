@@ -1,5 +1,25 @@
 # 更新日志
 
+## [v0.4.3] - 2026-12-26
+
+同步三端统一热修复与审计安全加固，修复 `bitrate` 单位误判、原平台重复请求、二维码双发及搜索竞态，并升级长尾奏歌词体验：
+
+### 紧急修复
+- **修复 `bitrate` kbps/bps 单位误判**（`AudioStreamValidator.swift`）：兼容 `128`/`320`/`999`/`1411` kbps，避免正常音质被误拒，并新增 `durationMs` 秒→毫秒防御换算。
+- **消除原平台重复请求 & 受限并发竞速**（`SourceSwitcher.swift`）：阶段 A 的 `1.5s` 独占窗口与阶段 B 复用同一个在飞 `ownTask`（不再取消重发）；直连 LX 限并发 `3`；跨平台回退改为仅在直连失败后执行（前 `2` 个命中平台 × 前 `2` 个健康 LX，总并发 `<= 3`）；版本错配惩罚由 `-65` 统一对齐为 `-25`。
+- **修复 `LoginModal` 双发 `createQr`**（`AppModals.swift`）：增加 `activeQrChannelId` 去重与可取消的 `qrCreateTask`，防止打开弹窗时 `onAppear` 与 `onChange` 重复申请二维码。
+- **修复搜索结果竞态覆盖（`P-02`）**（`SearchView.swift`）：新增 `searchGeneration` 与可取消 `searchTask`，丢弃过期慢搜索响应。
+
+### 安全加固
+- **插件 ID 与目录穿越校验（`C-06`）**（`PluginManifestValidator.swift`、`PluginManager.swift`）：强制校验 `^[A-Za-z0-9._-]{1,64}$`（禁止 `..`）与 `standardizedFileURL` 目录前缀。
+- **ZIP 解压炸弹防护（`C-10`）**（`MiniZipReader.swift`）：限制最多 `200` 个条目、总解压体积 `<= 50MB`。
+- **`SecRandomCopyBytes` 返回值校验（`C-15`）**（`HostCrypto.swift`）：拒绝静默忽略系统熵源错误。
+
+### 歌词与长尾奏体验
+- **异常单字与长尾奏软结束归一化**（`LyricParser.swift`）：基于原始时间轴补全行 `endMs` 后再过滤噪音行；逐字歌词单字时长钳制 `<= 6000ms`；纯 LRC 长尾奏/间奏（`> 8000ms`）按字数估算软结束。
+- **间奏呼吸点与句尾渐暗**（`NowPlayingSheet.swift`）：间奏等待点阈值下调至 `> 4000ms`，超过 `endMs + 400ms` 的当前行柔和降亮。
+- **单曲独立歌词偏移持久化 + 跨平台时长差异热换歌词**（`AppPreferences.swift`、`AppRuntime.swift`、`PlayerController.swift`）：按曲目保存独立时间偏移；歌词兜底匹配升级为 `scoreCandidateMatch >= 85`；解析音频与原曲时长差 `> 6s` 时后台静默重拉匹配歌词。
+
 ## [v0.4.2] - 2026-12-26
 
 修复扫码与网页登录、增强插件源一键安装体验、修复切歌进度条延迟归零，并升级为统一 `QualityRace` 全源并发竞速匹配引擎与下一首后台预加载：

@@ -13,9 +13,9 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "Release 标签（默认 v0.4.2）"
+        description: "Release 标签（默认 v0.4.3）"
         required: false
-        default: "v0.4.2"
+        default: "v0.4.3"
         type: string
       release_notes:
         description: "自定义 Release 说明（留空则自动从 CHANGELOG.md 提取）"
@@ -175,7 +175,7 @@ jobs:
           assert info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads") is True, "Missing NSAllowsArbitraryLoads!"
           assert len(info.get("UTExportedTypeDeclarations", [])) > 0, "Missing UTExportedTypeDeclarations!"
           ver = info.get("CFBundleShortVersionString")
-          assert ver == "0.4.2", f"Unexpected version: {ver}"
+          assert ver == "0.4.3", f"Unexpected version: {ver}"
           print("Compiled Info.plist checks PASSED!")
           '
           (cd dist && zip -qry Mune-unsigned.ipa Payload)
@@ -198,7 +198,7 @@ jobs:
           RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
         run: |
           set -e
-          TAG="${RELEASE_TAG:-v0.4.2}"
+          TAG="${RELEASE_TAG:-v0.4.3}"
           NOTES_FILE="/tmp/release-notes.md"
           if [ -n "$RELEASE_NOTES_INPUT" ]; then
             printf '%s\n' "$RELEASE_NOTES_INPUT" > "$NOTES_FILE"

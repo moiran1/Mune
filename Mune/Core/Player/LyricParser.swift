@@ -20,7 +20,7 @@ enum LyricParser {
         }
         guard !lines.isEmpty else { return [] }
 
-        // 补全每行 endMs
+        // 补全每行 endMs（基于原始全量时间轴计算，避免过滤作词/作曲噪音后错位）
         for i in 0..<lines.count where lines[i].endMs <= lines[i].startMs {
             if i + 1 < lines.count {
                 lines[i].endMs = max(lines[i].startMs + 200, lines[i + 1].startMs)
@@ -28,6 +28,7 @@ enum LyricParser {
                 lines[i].endMs = lines[i].startMs + 5000
             }
         }
+        normalizeLineEndings(&lines)
 
         // 两阶段对齐翻译与罗马音
         if !data.tlyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -40,6 +41,46 @@ enum LyricParser {
         }
 
         return filterNoiseLines(lines)
+    }
+
+    private static let maxWordDurationMs: Int64 = 6_000
+    private static let longGapThresholdMs: Int64 = 8_000
+    private static let minEstimatedLineMs: Int64 = 2_500
+    private static let maxEstimatedLineMs: Int64 = 8_000
+    private static let msPerCharEstimate: Int64 = 320
+
+    /// 归一化行结束时间：
+    /// 1) 逐字歌词钳制异常超长单字（>6s），按末字结束修正行 endMs（不超过下一行 startMs）；
+    /// 2) 纯 LRC 遇到长尾奏/间奏（gap > 8s）时按字数估算软结束时间，避免高亮长时间死锁。
+    static func normalizeLineEndings(_ lines: inout [TimedLyricLine]) {
+        for i in lines.indices {
+            let nextStart: Int64? = i + 1 < lines.count ? lines[i + 1].startMs : nil
+            if !lines[i].words.isEmpty {
+                var lastEnd = lines[i].startMs
+                for w in lines[i].words.indices {
+                    if lines[i].words[w].durationMs < 0 {
+                        lines[i].words[w].durationMs = 0
+                    } else if lines[i].words[w].durationMs > maxWordDurationMs {
+                        lines[i].words[w].durationMs = maxWordDurationMs
+                    }
+                    let wordEnd = lines[i].words[w].startMs + lines[i].words[w].durationMs
+                    if wordEnd > lastEnd { lastEnd = wordEnd }
+                }
+                if lastEnd > lines[i].startMs {
+                    lines[i].endMs = nextStart.map { min(lastEnd, $0) } ?? lastEnd
+                }
+            } else {
+                let gap = nextStart.map { $0 - lines[i].startMs } ?? (lines[i].endMs - lines[i].startMs)
+                if gap > longGapThresholdMs || (nextStart == nil && (lines[i].endMs <= lines[i].startMs || gap > longGapThresholdMs)) {
+                    let est = min(
+                        maxEstimatedLineMs,
+                        max(minEstimatedLineMs, Int64(lines[i].text.trimmingCharacters(in: .whitespacesAndNewlines).count) * msPerCharEstimate)
+                    )
+                    let dur = nextStart.map { min(est, max(0, $0 - lines[i].startMs)) } ?? est
+                    lines[i].endMs = lines[i].startMs + dur
+                }
+            }
+        }
     }
 
     static func parseLrc(_ text: String) -> [TimedLyricLine] {

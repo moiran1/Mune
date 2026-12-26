@@ -78,6 +78,40 @@ final class AppPreferences: @unchecked Sendable {
         set { defaults.set(Int(newValue), forKey: "mune_lyric_offset_ms") }
     }
 
+    var trackLyricOffsets: [String: Int64] {
+        get { load([String: Int64].self, key: "mune_track_lyric_offsets") ?? [:] }
+        set {
+            var trimmed = newValue
+            if trimmed.count > 300 {
+                let dropKeys = Array(trimmed.keys.sorted().prefix(trimmed.count - 300))
+                for k in dropKeys { trimmed.removeValue(forKey: k) }
+            }
+            save(trimmed, key: "mune_track_lyric_offsets")
+        }
+    }
+
+    func lyricOffsetMs(for songKey: String?) -> Int64 {
+        guard let key = songKey, !key.isEmpty, let perTrack = trackLyricOffsets[key] else {
+            return lyricOffsetMs
+        }
+        return perTrack
+    }
+
+    func setLyricOffsetMs(_ value: Int64, for songKey: String?) {
+        let clamped = max(-10_000, min(10_000, value))
+        if let key = songKey, !key.isEmpty {
+            var map = trackLyricOffsets
+            if clamped == 0 {
+                map.removeValue(forKey: key)
+            } else {
+                map[key] = clamped
+            }
+            trackLyricOffsets = map
+        } else {
+            lyricOffsetMs = clamped
+        }
+    }
+
     var showLyricTranslation: Bool {
         get { defaults.object(forKey: "mune_show_lyric_trans") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "mune_show_lyric_trans") }

@@ -19,6 +19,10 @@ final class SourceSwitcher: @unchecked Sendable {
     static let cacheTtlMs: Int64 = 15 * 60 * 1000
     static let matchCacheTtlMs: Int64 = 10 * 60 * 1000
     static let maxFallbackSearchConcurrency = 3
+    static let maxDirectLxConcurrency = 3
+    static let maxCrossPlatformMatches = 2
+    static let maxCrossPlatformLxPerPlatform = 2
+    static let maxCrossPlatformAudioConcurrency = 3
 
     let healthTracker = SourceHealthTracker()
     private let lock = NSLock()
@@ -132,9 +136,14 @@ final class SourceSwitcher: @unchecked Sendable {
 
         // 阶段 A：若原平台已登录（或免登录）、非 VIP 且未冷却，先给 800ms 独占窗口；
         // 超时或返回试听/失败则立刻进入全源并发竞速，绝不死等。
-        if ownCanRaceStaggered, let plat = ownPlatform {
-            let fastOwn: ResolvedAudioStream? = await Self.withOptionalTimeout(0.8) {
-                await self.attemptOfficialPlatform(
+        // 阶段 A：创建唯一原平台在飞 Task；若已登录（或免登录）、非 VIP 且未冷却，先给 1.5s 独占窗口；
+        // 超时后不取消也不重复发起，阶段 B 直接复用同一个 ownTask 参与直连竞速。
+        var ownTask: Task<ResolvedAudioStream?, Never>? = nil
+        if let plat = ownPlatform,
+           !healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: ownSourceKey) {
+            ownTask = Task<ResolvedAudioStream?, Never> { [weak self] in
+                guard let self = self else { return nil }
+                return await self.attemptOfficialPlatform(
                     plat: plat,
                     targetSong: song,
                     originalSong: song,
@@ -144,13 +153,69 @@ final class SourceSwitcher: @unchecked Sendable {
                     allowSkipProbeIfComplete: true
                 )
             }
-            if let fastHit = fastOwn {
-                putCachedStream(songKey: song.stableKey, quality: quality, stream: fastHit)
-                return fastHit
+            if ownCanRaceStaggered, let inFlightOwn = ownTask {
+                let fastOwn: ResolvedAudioStream? = await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+                    group.addTask { await inFlightOwn.value }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+                if let fastHit = fastOwn {
+                    putCachedStream(songKey: song.stableKey, quality: quality, stream: fastHit)
+                    return fastHit
+                }
             }
         }
 
-        // 阶段 B：全源并发竞速（原平台 + 全部直连 LX 并发首胜 + 3 路跨平台搜索 -> 跨平台官方与 LX 并发首胜）
+        // 阶段 B：直连竞速（复用原平台 ownTask + 直连 LX 并发首胜，最大并发 3）
+        let directWinner: ResolvedAudioStream? = await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+            if let inFlightOwn = ownTask {
+                group.addTask { await inFlightOwn.value }
+            }
+            if tryLx {
+                let lxPlat = PlatformBrandHelper.toLxPlatform(song.provider)
+                let directRuntimes = self.rankedLxRuntimes(
+                    pluginManager.activeLxRuntimes().filter { $0.supportsPlatform(lxPlat) }
+                )
+                if !directRuntimes.isEmpty {
+                    group.addTask { [weak self] in
+                        guard let self = self else { return nil }
+                        return await self.runLimitedFirstWin(limit: Self.maxDirectLxConcurrency, items: directRuntimes) { lx in
+                            await self.resolveSingleLxRuntime(
+                                lx: lx,
+                                targetSong: song,
+                                originalSongKey: song.stableKey,
+                                desiredQuality: quality,
+                                pluginManager: pluginManager,
+                                blacklistLabels: blacklistLabels,
+                                crossPlatform: false,
+                                expectedDurationMs: song.durationMs
+                            )
+                        }
+                    }
+                }
+            }
+
+            for await result in group {
+                if let hit = result {
+                    ownTask?.cancel()
+                    group.cancelAll()
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        if let winner = directWinner {
+            putCachedStream(songKey: song.stableKey, quality: quality, stream: winner)
+            return winner
+        }
+
+        // 阶段 C：仅在直连官方与直连 LX 均失败后，才执行跨平台回退（前 2 个命中平台 × 前 2 个健康 LX，总并发 <= 3）
         let otherPlatformsRaw = (tryOfficial || tryLx)
             ? pluginManager.activePlatforms.filter { $0.sourceId != song.provider && ($0.canSearch() || $0.isForeignSongSource()) }
             : []
@@ -160,79 +225,22 @@ final class SourceSwitcher: @unchecked Sendable {
             (otherPlatformOrderMap["official:\($0.sourceId)"] ?? Int.max) < (otherPlatformOrderMap["official:\($1.sourceId)"] ?? Int.max)
         }
 
-        let raceWinner: ResolvedAudioStream? = await withTaskGroup(of: ResolvedAudioStream?.self) { group in
-            // 1) 原平台继续参与并发竞速（若前面 800ms 窗口未完成或属于未登录/VIP/冷却场景）
-            if let plat = ownPlatform,
-               !healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: ownSourceKey) {
-                group.addTask { [weak self] in
-                    guard let self = self else { return nil }
-                    return await self.attemptOfficialPlatform(
-                        plat: plat,
-                        targetSong: song,
-                        originalSong: song,
-                        quality: quality,
-                        sourceKey: ownSourceKey,
-                        previewBox: previewBox,
-                        allowSkipProbeIfComplete: true
-                    )
-                }
-            }
-
-            // 2) 所有支持原平台的 LX 音源并发竞速（首胜即返回，不被坏源串行卡死）
-            if tryLx {
-                let lxPlat = PlatformBrandHelper.toLxPlatform(song.provider)
-                let directRuntimes = self.rankedLxRuntimes(
-                    pluginManager.activeLxRuntimes().filter { $0.supportsPlatform(lxPlat) }
-                )
-                for lx in directRuntimes {
-                    group.addTask { [weak self] in
-                        guard let self = self else { return nil }
-                        return await self.resolveSingleLxRuntime(
-                            lx: lx,
-                            targetSong: song,
-                            originalSongKey: song.stableKey,
-                            desiredQuality: quality,
-                            pluginManager: pluginManager,
-                            blacklistLabels: blacklistLabels,
-                            crossPlatform: false,
-                            expectedDurationMs: song.durationMs
-                        )
-                    }
-                }
-            }
-
-            // 3) 跨平台 3 路并发搜索 -> 跨平台官方源 & 跨平台 LX 并发首胜
-            if !otherPlatforms.isEmpty {
-                group.addTask { [weak self] in
-                    guard let self = self else { return nil }
-                    return await self.raceCrossPlatformSources(
-                        song: song,
-                        platforms: otherPlatforms,
-                        quality: quality,
-                        tryOfficial: tryOfficial,
-                        tryLx: tryLx,
-                        pluginManager: pluginManager,
-                        blacklistLabels: blacklistLabels,
-                        previewBox: previewBox
-                    )
-                }
-            }
-
-            for await result in group {
-                if let hit = result {
-                    group.cancelAll()
-                    return hit
-                }
-            }
-            return nil
+        if !otherPlatforms.isEmpty,
+           let crossWinner = await raceCrossPlatformSources(
+               song: song,
+               platforms: otherPlatforms,
+               quality: quality,
+               tryOfficial: tryOfficial,
+               tryLx: tryLx,
+               pluginManager: pluginManager,
+               blacklistLabels: blacklistLabels,
+               previewBox: previewBox
+           ) {
+            putCachedStream(songKey: song.stableKey, quality: quality, stream: crossWinner)
+            return crossWinner
         }
 
-        if let winner = raceWinner {
-            putCachedStream(songKey: song.stableKey, quality: quality, stream: winner)
-            return winner
-        }
-
-        // 阶段 C：仅在所有完整源均不可用时返回试听兜底（绝不写入 15 分钟缓存）
+        // 阶段 D：仅在所有完整源均不可用时返回试听兜底（绝不写入 15 分钟缓存）
         if var fb = previewBox.get() {
             if !fb.sourceLabel.contains("试听") {
                 fb.sourceLabel = "\(fb.sourceLabel) · 试听"
@@ -310,6 +318,35 @@ final class SourceSwitcher: @unchecked Sendable {
         return verified
     }
 
+    private func runLimitedFirstWin<T: Sendable>(
+        limit: Int,
+        items: [T],
+        operation: @escaping @Sendable (T) async -> ResolvedAudioStream?
+    ) async -> ResolvedAudioStream? {
+        guard !items.isEmpty else { return nil }
+        let cap = max(1, min(limit, items.count))
+        return await withTaskGroup(of: ResolvedAudioStream?.self) { group in
+            var nextIndex = 0
+            while nextIndex < cap {
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask { await operation(item) }
+            }
+            while let result = await group.next() {
+                if let hit = result {
+                    group.cancelAll()
+                    return hit
+                }
+                if nextIndex < items.count && !Task.isCancelled {
+                    let item = items[nextIndex]
+                    nextIndex += 1
+                    group.addTask { await operation(item) }
+                }
+            }
+            return nil
+        }
+    }
+
     private func raceCrossPlatformSources(
         song: Song,
         platforms: [ScriptPlatform],
@@ -320,7 +357,6 @@ final class SourceSwitcher: @unchecked Sendable {
         blacklistLabels: Set<String>,
         previewBox: PreviewFallbackBox
     ) async -> ResolvedAudioStream? {
-        // 先处理无需搜索的外源插件（例如 Apple Music/聚合外源）
         var foreignDirect: [ScriptPlatform] = []
         if tryOfficial {
             foreignDirect = platforms.filter {
@@ -330,31 +366,38 @@ final class SourceSwitcher: @unchecked Sendable {
         let matchedByProvider = await searchCrossPlatformMatches(song: song, platforms: platforms)
         guard !Task.isCancelled else { return nil }
 
-        return await withTaskGroup(of: ResolvedAudioStream?.self) { group in
-            for plat in foreignDirect {
-                let sKey = "official:\(plat.sourceId)"
-                if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) { continue }
-                group.addTask { [weak self] in
-                    guard let self = self else { return nil }
-                    return await self.attemptOfficialPlatform(
-                        plat: plat,
-                        targetSong: song,
-                        originalSong: song,
-                        quality: quality,
-                        sourceKey: sKey,
-                        previewBox: previewBox,
-                        allowSkipProbeIfComplete: false
-                    )
-                }
-            }
+        var tasks: [@Sendable () async -> ResolvedAudioStream?] = []
 
-            if tryOfficial {
-                for plat in platforms where !plat.isForeignSongSource() && plat.canAudio() {
-                    guard let matched = matchedByProvider[plat.sourceId] else { continue }
-                    if isBlacklisted(plat.displayName, blacklist: blacklistLabels) { continue }
-                    let sKey = "official:\(plat.sourceId)"
-                    if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) { continue }
-                    group.addTask { [weak self] in
+        for plat in foreignDirect {
+            let sKey = "official:\(plat.sourceId)"
+            if healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) { continue }
+            tasks.append { [weak self] in
+                guard let self = self else { return nil }
+                return await self.attemptOfficialPlatform(
+                    plat: plat,
+                    targetSong: song,
+                    originalSong: song,
+                    quality: quality,
+                    sourceKey: sKey,
+                    previewBox: previewBox,
+                    allowSkipProbeIfComplete: false
+                )
+            }
+        }
+
+        let matchedPlatforms = Array(
+            platforms
+                .filter { !$0.isForeignSongSource() && matchedByProvider[$0.sourceId] != nil }
+                .prefix(Self.maxCrossPlatformMatches)
+        )
+        let topLx = tryLx ? self.rankedLxRuntimes(pluginManager.activeLxRuntimes()) : []
+
+        for plat in matchedPlatforms {
+            guard let matched = matchedByProvider[plat.sourceId] else { continue }
+            if tryOfficial && plat.canAudio() && !isBlacklisted(plat.displayName, blacklist: blacklistLabels) {
+                let sKey = "official:\(plat.sourceId)"
+                if !healthTracker.hasRecentTrackFailure(songKey: song.stableKey, sourceKey: sKey) {
+                    tasks.append { [weak self] in
                         guard let self = self else { return nil }
                         return await self.attemptOfficialPlatform(
                             plat: plat,
@@ -368,38 +411,29 @@ final class SourceSwitcher: @unchecked Sendable {
                     }
                 }
             }
-
-            if tryLx && !matchedByProvider.isEmpty {
-                let allLx = self.rankedLxRuntimes(pluginManager.activeLxRuntimes())
-                for plat in platforms {
-                    guard let matchedSong = matchedByProvider[plat.sourceId] else { continue }
-                    let lxPlat = PlatformBrandHelper.toLxPlatform(matchedSong.provider)
-                    let supporting = allLx.filter { $0.supportsPlatform(lxPlat) }
-                    for lx in supporting {
-                        group.addTask { [weak self] in
-                            guard let self = self else { return nil }
-                            return await self.resolveSingleLxRuntime(
-                                lx: lx,
-                                targetSong: matchedSong,
-                                originalSongKey: song.stableKey,
-                                desiredQuality: quality,
-                                pluginManager: pluginManager,
-                                blacklistLabels: blacklistLabels,
-                                crossPlatform: true,
-                                expectedDurationMs: max(song.durationMs, matchedSong.durationMs)
-                            )
-                        }
+            if tryLx && !topLx.isEmpty {
+                let lxPlat = PlatformBrandHelper.toLxPlatform(matched.provider)
+                let supporting = Array(topLx.filter { $0.supportsPlatform(lxPlat) }.prefix(Self.maxCrossPlatformLxPerPlatform))
+                for lx in supporting {
+                    tasks.append { [weak self] in
+                        guard let self = self else { return nil }
+                        return await self.resolveSingleLxRuntime(
+                            lx: lx,
+                            targetSong: matched,
+                            originalSongKey: song.stableKey,
+                            desiredQuality: quality,
+                            pluginManager: pluginManager,
+                            blacklistLabels: blacklistLabels,
+                            crossPlatform: true,
+                            expectedDurationMs: max(song.durationMs, matched.durationMs)
+                        )
                     }
                 }
             }
+        }
 
-            for await result in group {
-                if let hit = result {
-                    group.cancelAll()
-                    return hit
-                }
-            }
-            return nil
+        return await runLimitedFirstWin(limit: Self.maxCrossPlatformAudioConcurrency, items: tasks) { op in
+            await op()
         }
     }
 
@@ -743,7 +777,7 @@ final class SourceSwitcher: @unchecked Sendable {
             else if diff > 15_000 { score -= 25 }
         }
         if AudioStreamValidator.isVersionMismatch(originalTitle: original.title, candidateTitle: candidate.title) {
-            score -= 65
+            score -= 25
         }
         return score
     }
@@ -796,7 +830,7 @@ final class SourceSwitcher: @unchecked Sendable {
         }
 
         if AudioStreamValidator.isVersionMismatch(originalTitle: reference.title, candidateTitle: candidate.title) {
-            score -= 65
+            score -= 25
         }
 
         if candidate.id == reference.id && candidate.provider == reference.provider {

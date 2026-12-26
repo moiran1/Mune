@@ -72,16 +72,20 @@ enum AudioStreamValidator {
         if trialUrlMarkers.contains(where: { lowerUrl.contains($0) }) {
             return StreamValidationResult(isTrialOrIncomplete: true, reason: "URL 命中试听片段特征")
         }
-        if durationMs > 0 && expectedDurationMs >= 60_000 {
-            if durationMs < Int64(Double(expectedDurationMs) * 0.65) {
-                return StreamValidationResult(isTrialOrIncomplete: true, reason: "返回时长过短（\(durationMs / 1000)s/\(expectedDurationMs / 1000)s）")
+        let normalizedDurationMs: Int64 = (durationMs > 0 && durationMs < 1_000 && expectedDurationMs >= 30_000)
+            ? durationMs * 1_000
+            : durationMs
+        if normalizedDurationMs > 0 && expectedDurationMs >= 60_000 {
+            if normalizedDurationMs < Int64(Double(expectedDurationMs) * 0.65) {
+                return StreamValidationResult(isTrialOrIncomplete: true, reason: "返回时长过短（\(normalizedDurationMs / 1000)s/\(expectedDurationMs / 1000)s）")
             }
-            if expectedDurationMs >= 75_000 && durationMs <= 46_000 {
-                return StreamValidationResult(isTrialOrIncomplete: true, reason: "返回时长疑似试听（\(durationMs / 1000)s）")
+            if expectedDurationMs >= 75_000 && normalizedDurationMs <= 46_000 {
+                return StreamValidationResult(isTrialOrIncomplete: true, reason: "返回时长疑似试听（\(normalizedDurationMs / 1000)s）")
             }
         }
-        if bitrate > 0 && bitrate < 96_000 {
-            return StreamValidationResult(isTrialOrIncomplete: true, reason: "码率过低（\(bitrate / 1000)kbps）")
+        let bitrateKbps = bitrate >= 10_000 ? (bitrate / 1000) : bitrate
+        if bitrateKbps > 0 && bitrateKbps < 96 {
+            return StreamValidationResult(isTrialOrIncomplete: true, reason: "码率过低（\(bitrateKbps)kbps）")
         }
         if sizeBytes > 0 && expectedDurationMs >= 60_000 && sizeBytes < 450_000 {
             return StreamValidationResult(isTrialOrIncomplete: true, reason: "文件体积过小（\(sizeBytes / 1024)KB）")

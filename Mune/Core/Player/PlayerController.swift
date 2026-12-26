@@ -556,6 +556,9 @@ final class PlayerController {
                 if stream.isTrial {
                     self.onToast("暂无完整音源，当前为试听片段，可点击右上角换源")
                 }
+                if stream.durationMs > 0 && song.durationMs > 0 && abs(stream.durationMs - song.durationMs) > 6_000 {
+                    self.hotSwapLyricsForDuration(song: song, targetDurationMs: stream.durationMs, generation: gen)
+                }
                 self.prepareAndPlay(stream: stream, song: song, seekToMs: seekToMs, autoPlay: autoPlay, generation: gen)
                 self.endBgTask()
             }
@@ -943,8 +946,12 @@ final class PlayerController {
             let found: LyricsData? = await withTaskGroup(of: LyricsData?.self) { group in
                 for plat in candidates {
                     group.addTask {
-                        let hits = await plat.searchSongs(query, limit: 3)
-                        guard let best = hits.first(where: { SourceSwitcher.scoreMatch(original: song, candidate: $0) >= 70 }),
+                        let hits = await plat.searchSongs(query, limit: 5)
+                        let ranked = hits
+                            .map { ($0, SourceSwitcher.scoreCandidateMatch(reference: song, candidate: $0)) }
+                            .filter { $0.1 >= 85 }
+                            .max { $0.1 < $1.1 }?.0
+                        guard let best = ranked,
                               let lrc = await plat.getLyrics(best),
                               !lrc.lines.isEmpty else {
                             return nil
@@ -964,6 +971,49 @@ final class PlayerController {
                 self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
                 await MainActor.run {
                     guard self.loadGeneration == gen else { return }
+                    self.ui.currentLyrics = lrc
+                    self.ui.lyricLines = lrc.lines
+                }
+            }
+        }
+    }
+
+    /// 实际解析出的跨平台音频与原歌曲时长差异 > 6s 时，静默重拉匹配该时长的歌词并热替换。
+    private func hotSwapLyricsForDuration(song: Song, targetDurationMs: Int64, generation gen: Int) {
+        var refSong = song
+        refSong.durationMs = targetDurationMs
+        let candidates = pluginManager.activePlatforms.filter { $0.canSearch() }
+        guard !candidates.isEmpty else { return }
+        let query = "\(song.title) \(song.artists.first?.name ?? "")"
+        Task { [weak self] in
+            guard let self = self else { return }
+            let found: LyricsData? = await withTaskGroup(of: LyricsData?.self) { group in
+                for plat in candidates {
+                    group.addTask {
+                        let hits = await plat.searchSongs(query, limit: 5)
+                        guard let best = hits
+                            .map({ ($0, SourceSwitcher.scoreCandidateMatch(reference: refSong, candidate: $0)) })
+                            .filter({ $0.1 >= 95 && ($0.0.durationMs > 0 && abs($0.0.durationMs - targetDurationMs) <= 4_000) })
+                            .max(by: { $0.1 < $1.1 })?.0,
+                              let lrc = await plat.getLyrics(best),
+                              !lrc.lines.isEmpty else {
+                            return nil
+                        }
+                        return lrc
+                    }
+                }
+                for await result in group {
+                    if let hit = result {
+                        group.cancelAll()
+                        return hit
+                    }
+                }
+                return nil
+            }
+            if let lrc = found {
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
                     self.ui.currentLyrics = lrc
                     self.ui.lyricLines = lrc.lines
                 }
@@ -1114,7 +1164,8 @@ final class PlayerController {
             guard let self = self else { return }
             guard self.ui.status == .playing || self.progress.isBuffering else { return }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let interp = self.lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: self.prefs.lyricOffsetMs)
+            let off = self.prefs.lyricOffsetMs(for: self.ui.currentSong?.stableKey)
+            let interp = self.lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: off)
             if abs(self.progress.lyricPositionMs - interp) >= 16 {
                 self.progress.lyricPositionMs = interp
             }
@@ -1130,7 +1181,7 @@ final class PlayerController {
             speed: ui.playbackSpeed,
             nowMs: nowMs
         )
-        progress.lyricPositionMs = lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: prefs.lyricOffsetMs)
+        progress.lyricPositionMs = lyricClock.interpolatedPositionMs(nowMs: nowMs, offsetMs: prefs.lyricOffsetMs(for: ui.currentSong?.stableKey))
     }
 
     // MARK: - AudioSession & Remote Controls
