@@ -27,7 +27,7 @@
           "date": "2026-12-26",
           "localizedDescription": "修复 SideStore 侧载黑边与 Info.plist 覆写问题；新增 SideStore/AltStore 订阅源、AMLL TTML 逐字歌词与扫光、封面主色动态流光与详情底色、画中画悬浮歌词、AirPlay 路由、FLAC 真音质探测、插件三态 matchOnly、跨平台评论、短信登录、淡入淡出与 Siri 快捷指令。",
           "downloadURL": "https://github.com/moiran1/Mune/releases/download/v0.4.0/Mune-unsigned.ipa",
-          "size": 2115875,
+          "size": 2245710,
           "minOSVersion": "17.0"
         },
         {
