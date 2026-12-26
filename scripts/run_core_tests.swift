@@ -222,6 +222,85 @@ struct CoreTestRunner {
         let matchB = Song(id: "2", provider: "qq", title: "晴天", artists: [ArtistCredit(name: "周杰伦")], durationMs: 270_000)
         check(SourceSwitcher.scoreMatch(original: matchA, candidate: matchB) >= 90, "换源匹配打分")
 
+        // 7. v0.2.0 新增能力测试：更新检查、进度条数学、缓存统计、口味预设与平台歌单、BOM 剥离
+        check(PluginUpdateChecker.parseSemanticVersion("v1.2.3-beta+1") == [1, 2, 3], "SemVer 解析带前缀/预发布标签")
+        check(PluginUpdateChecker.parseSemanticVersion("1.2") == [1, 2], "SemVer 解析两位版本")
+        check(PluginUpdateChecker.isNewerVersion(current: "1.2", candidate: "1.2.1"), "SemVer 新版本比较")
+        check(!PluginUpdateChecker.isNewerVersion(current: "1.2.0", candidate: "v1.2"), "SemVer 同版本比较")
+        let installedRec = InstalledPluginRecord(
+            manifest: PluginManifest(id: "demo.pkg", name: "演示插件", version: "1.0.0"),
+            scriptPath: "/tmp/demo/main.js",
+            enabled: true
+        )
+        let catalog: [String: [PluginSourceIndexItem]] = [
+            "https://src1.example/index.json": [
+                PluginSourceIndexItem(id: "demo.pkg", name: "演示插件", version: "1.1.0", url: "https://src1.example/110.codaplugin", description: "s1")
+            ],
+            "https://src2.example/index.json": [
+                PluginSourceIndexItem(id: "demo.pkg", name: "演示插件", version: "1.3.0", url: "https://src2.example/130.codaplugin", description: "s2")
+            ]
+        ]
+        let foundUpdates = PluginUpdateChecker.computePluginUpdates(installed: [installedRec], catalogBySource: catalog)
+        check(foundUpdates.count == 1 && foundUpdates[0].latestVersion == "1.3.0", "PluginUpdateChecker 多源选最高版本")
+
+        check(PlaybackSliderMath.msForLocation(x: -10, width: 200, durationMs: 100_000) == 0, "进度条左边界钳制")
+        check(PlaybackSliderMath.msForLocation(x: 50, width: 200, durationMs: 100_000) == 25_000, "进度条点击位置换算")
+        check(PlaybackSliderMath.msForLocation(x: 260, width: 200, durationMs: 100_000) == 100_000, "进度条右边界钳制")
+        check(PlaybackSliderMath.msForLocation(x: 50, width: 200, durationMs: 0) == 0, "进度条零时长保护")
+        check(abs(PlaybackSliderMath.fraction(positionMs: 30_000, durationMs: 120_000) - 0.25) < 0.0001, "进度条比例计算")
+
+        do {
+            let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mune-cache-test-\(UUID().uuidString)", isDirectory: true)
+            let tmpCache = tmpBase.appendingPathComponent("cache", isDirectory: true)
+            let tmpDl = tmpBase.appendingPathComponent("dl", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpBase) }
+            let cm = AudioCacheManager(customCacheDir: tmpCache, customDownloadsDir: tmpDl)
+            let audioBytes = Data("ID3".utf8) + Data(repeating: 0x01, count: 2048)
+            _ = try cm.saveCachedAudio(audioBytes, forKey: "track_abc", suggestedExt: "mp3")
+            check(cm.cachedFileCount() == 1 && cm.totalCacheBytes() == Int64(audioBytes.count), "AudioCacheManager 写入与统计")
+            cm.clearCache()
+            check(cm.cachedFileCount() == 0 && cm.totalCacheBytes() == 0, "AudioCacheManager 清理归零")
+        } catch {
+            check(false, "AudioCacheManager 测试异常", error.localizedDescription)
+        }
+
+        let localCfg = LocalTasteRecommender.config(for: .local)
+        let hybridCfg = LocalTasteRecommender.config(for: .hybrid)
+        check(LocalTasteRecommender.inferPreset(from: localCfg) == .local && LocalTasteRecommender.inferPreset(from: hybridCfg) == .hybrid, "口味预设推断")
+        let toggled1 = LocalTasteRecommender.toggleSelection(currentMode: "all", currentIds: [], allIds: ["a", "b"], togglingId: "a", enabled: false)
+        check(toggled1.mode == "selected" && toggled1.ids == ["b"], "歌单勾选 all->selected")
+        let toggled2 = LocalTasteRecommender.toggleSelection(currentMode: "selected", currentIds: ["b"], allIds: ["a", "b"], togglingId: "b", enabled: false)
+        check(toggled2.mode == "none" && toggled2.ids.isEmpty, "歌单勾选 selected->none")
+        let toggled3 = LocalTasteRecommender.toggleSelection(currentMode: "selected", currentIds: ["b"], allIds: ["a", "b"], togglingId: "a", enabled: true)
+        check(toggled3.mode == "all" && toggled3.ids.isEmpty, "歌单勾选 selected->all")
+
+        var platCfg = LocalTasteRecommender.config(for: .platform)
+        platCfg.platformPlaylistSeedMode = "selected"
+        platCfg.selectedPlatformSeedPlaylistKeys = ["netease:pl1"]
+        platCfg.platformPlaylistDedupMode = "selected"
+        platCfg.selectedPlatformDedupPlaylistKeys = ["netease:pl2"]
+        let plTrack1 = Song(id: "p1", provider: "netease", title: "稻香", artists: [ArtistCredit(name: "周杰伦")])
+        let plTrack2 = Song(id: "p2", provider: "netease", title: "告白气球", artists: [ArtistCredit(name: "周杰伦")])
+        let seeds = LocalTasteRecommender.buildSeedSongs(
+            config: platCfg,
+            likedSongs: [],
+            localPlaylists: [],
+            platformLikedSongs: [],
+            platformPlaylists: ["netease:pl1": [plTrack1], "netease:pl2": [plTrack2]]
+        )
+        let dedups = LocalTasteRecommender.buildDedupSignatures(
+            config: platCfg,
+            likedSongs: [],
+            localPlaylists: [],
+            platformLikedSongs: [],
+            platformPlaylists: ["netease:pl1": [plTrack1], "netease:pl2": [plTrack2]]
+        )
+        check(seeds.map(\.id) == ["p1"] && dedups.contains(LocalTasteRecommender.songSignature(plTrack2)) && !dedups.contains(LocalTasteRecommender.songSignature(plTrack1)), "平台歌单种子与去重分离")
+        let summaryText = LocalTasteRecommender.formatSummary(config: platCfg, localPlaylistCount: 1, platformPlaylistCount: 2, recallPlatformCount: 3)
+        check(summaryText.contains("平台红心") && summaryText.contains("1个平台歌单"), "口味筛选摘要格式化")
+
+        check(PluginManager.stripBom("\u{FEFF}/** @name BOMTest */") == "/** @name BOMTest */", "PluginManager UTF-8 BOM 剥离")
+
         print("=== 结果：\(passed) 通过，\(failed) 失败 ===")
         exit(failed == 0 ? 0 : 1)
     }

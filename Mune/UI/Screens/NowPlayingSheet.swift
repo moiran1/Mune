@@ -21,8 +21,6 @@ struct NowPlayingSheet: View {
         let song = ui.currentSong
 
         ZStack {
-            FluidAmbientBackground(coverUrl: song?.coverUrl, fallbackAccent: Color(hex: 0xFA3F59))
-
             VStack(spacing: 0) {
                 // 顶栏
                 HStack(spacing: 12) {
@@ -248,6 +246,11 @@ struct NowPlayingSheet: View {
                 .padding(.bottom, 26)
                 .padding(.top, 6)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                FluidAmbientBackground(coverUrl: song?.coverUrl, fallbackAccent: Color(hex: 0xFA3F59))
+            }
+            .clipped()
 
             if showSourceSwitcher {
                 SourceSwitcherModal(player: player) { showSourceSwitcher = false }
@@ -357,23 +360,57 @@ private struct PlaybackSliderBar: View {
     let onCommitSeek: (Int64) -> Void
 
     var body: some View {
-        let total = Double(max(1, progress.durationMs))
-        let current = draggingValue ?? Double(min(progress.positionMs, progress.durationMs))
+        let total = max(Int64(1), progress.durationMs)
+        let current = draggingValue ?? Double(min(progress.positionMs, total))
+        let ratio = PlaybackSliderMath.fraction(positionMs: Int64(current), durationMs: total)
+        let isDragging = draggingValue != nil
+
         VStack(spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { min(max(0, current), total) },
-                    set: { draggingValue = $0 }
-                ),
-                in: 0...total,
-                onEditingChanged: { editing in
-                    if !editing, let val = draggingValue {
-                        draggingValue = nil
-                        onCommitSeek(Int64(val))
-                    }
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                let trackHeight: CGFloat = isDragging ? 7 : 4.5
+                let knobSize: CGFloat = isDragging ? 18 : 13
+                let thumbX = min(max(0, width * ratio), width)
+
+                ZStack(alignment: .leading) {
+                    // 背景轨道
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: trackHeight)
+
+                    // 缓冲进度
+                    Capsule()
+                        .fill(Color.white.opacity(0.35))
+                        .frame(width: max(0, width * min(1, max(0, progress.bufferedFraction))), height: trackHeight)
+
+                    // 已播放进度
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: thumbX, height: trackHeight)
+
+                    // 拖拽指示圆点
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: knobSize, height: knobSize)
+                        .shadow(color: Color.black.opacity(0.35), radius: 4, y: 1)
+                        .offset(x: max(0, min(width - knobSize, thumbX - knobSize / 2)))
                 }
-            )
-            .tint(.white)
+                .frame(height: 36)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let ms = PlaybackSliderMath.msForLocation(x: Double(value.location.x), width: Double(width), durationMs: total)
+                            draggingValue = Double(ms)
+                        }
+                        .onEnded { value in
+                            let ms = PlaybackSliderMath.msForLocation(x: Double(value.location.x), width: Double(width), durationMs: total)
+                            draggingValue = nil
+                            onCommitSeek(ms)
+                        }
+                )
+            }
+            .frame(height: 36)
 
             HStack {
                 Text(TimeFormatHelper.formatMs(Int64(current)))

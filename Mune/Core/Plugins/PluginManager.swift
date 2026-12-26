@@ -15,6 +15,9 @@ final class PluginManager {
     private(set) var pluginStatuses: [String: PluginRuntimeStatus] = [:]
     private(set) var lxStatuses: [String: PluginRuntimeStatus] = [:]
     private(set) var activePlatforms: [ScriptPlatform] = []
+    private(set) var pluginSources: [String] = []
+    private(set) var availableUpdates: [PluginUpdateInfo] = []
+    private(set) var checkingUpdates: Bool = false
     private(set) var revision: Int = 0
 
     private var pluginRuntimes: [String: PluginRuntime] = [:]
@@ -46,6 +49,7 @@ final class PluginManager {
 
         self.installedPlugins = prefs.loadPlugins()
         self.installedLxScripts = prefs.loadLxScripts()
+        self.pluginSources = prefs.pluginSources
     }
 
     var activePluginCount: Int { pluginRuntimes.values.filter(\.isActive).count }
@@ -59,21 +63,129 @@ final class PluginManager {
         lxRuntimes.values.filter(\.isReady)
     }
 
+    func applyPriorityOrder() {
+        rebuildPlatforms()
+    }
+
+    // MARK: - Plugin Sources & Selective Install
+
+    @MainActor
+    func addPluginSource(_ rawUrl: String) {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !pluginSources.contains(trimmed) else { return }
+        pluginSources.append(trimmed)
+        prefs.pluginSources = pluginSources
+    }
+
+    @MainActor
+    func removePluginSource(_ url: String) {
+        pluginSources.removeAll { $0 == url }
+        prefs.pluginSources = pluginSources
+    }
+
+    func fetchPluginIndex(from rawUrl: String) async throws -> [PluginSourceIndexItem] {
+        let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 20)
+        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
+        let items = PluginManifestValidator.parsePluginIndex(text)
+        guard !items.isEmpty else {
+            throw HostCryptoError.invalidInput("未在该地址解析到有效插件目录")
+        }
+        await MainActor.run {
+            self.addPluginSource(urlStr)
+        }
+        return items
+    }
+
+    func installPluginFromUrl(_ rawUrl: String, sourceUrl: String = "", accounts: [AccountRecord] = []) async throws -> InstalledPluginRecord {
+        let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 45)
+        guard data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B else {
+            throw HostCryptoError.invalidInput("下载内容不是有效的 .codaplugin ZIP 包")
+        }
+        return try await installPluginZipData(data, sourceUrl: sourceUrl.isEmpty ? urlStr : sourceUrl, accounts: accounts)
+    }
+
+    // MARK: - Auto Update Check
+
+    @discardableResult
+    func checkForUpdates() async -> [PluginUpdateInfo] {
+        let sources = await MainActor.run { self.pluginSources }
+        let installed = await MainActor.run { self.installedPlugins }
+        guard !sources.isEmpty, !installed.isEmpty else {
+            await MainActor.run { self.availableUpdates = [] }
+            return []
+        }
+        await MainActor.run { self.checkingUpdates = true }
+        var catalog: [String: [PluginSourceIndexItem]] = [:]
+        await withTaskGroup(of: (String, [PluginSourceIndexItem]?).self) { group in
+            for src in sources {
+                group.addTask { [weak self] in
+                    guard let self = self else { return (src, nil) }
+                    do {
+                        let (data, _) = try await self.netProvider.downloadData(url: src, timeoutSec: 15)
+                        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
+                        return (src, PluginManifestValidator.parsePluginIndex(text))
+                    } catch {
+                        return (src, nil)
+                    }
+                }
+            }
+            for await (src, list) in group {
+                if let list = list, !list.isEmpty {
+                    catalog[src] = list
+                }
+            }
+        }
+        let updates = PluginUpdateChecker.computePluginUpdates(installed: installed, catalogBySource: catalog)
+        await MainActor.run {
+            self.availableUpdates = updates
+            self.checkingUpdates = false
+        }
+        return updates
+    }
+
+    func updatePlugin(_ info: PluginUpdateInfo, accounts: [AccountRecord]) async throws {
+        _ = try await installPluginFromUrl(info.downloadUrl, sourceUrl: info.sourceUrl, accounts: accounts)
+        await MainActor.run {
+            self.availableUpdates.removeAll { $0.pluginId == info.pluginId }
+        }
+    }
+
+    func updateAllPlugins(accounts: [AccountRecord]) async -> (succeeded: Int, failed: Int) {
+        let snapshot = await MainActor.run { self.availableUpdates }
+        var ok = 0
+        var fail = 0
+        for info in snapshot {
+            do {
+                try await updatePlugin(info, accounts: accounts)
+                ok += 1
+            } catch {
+                fail += 1
+                onLog("plugins", "error", "更新 \(info.pluginName) 失败：\(error.localizedDescription)")
+            }
+        }
+        return (ok, fail)
+    }
+
+    // MARK: - Restore / Retry / Lifecycle
+
     func restoreAllAsync(accounts: [AccountRecord]) async {
-        // 先启动所有已启用插件与洛雪音源
+        let plugins = await MainActor.run { self.installedPlugins }
+        let lxs = await MainActor.run { self.installedLxScripts }
         await withTaskGroup(of: Void.self) { group in
-            for record in installedPlugins {
+            for record in plugins {
                 if !record.enabled {
-                    updatePluginStatus(record.manifest.id, RuntimeState.disabled, "已停用")
+                    await updatePluginStatus(record.manifest.id, .disabled, "已停用")
                     continue
                 }
                 group.addTask { [weak self] in
                     await self?.startPlugin(record, accounts: accounts)
                 }
             }
-            for lx in installedLxScripts {
+            for lx in lxs {
                 if !lx.enabled {
-                    updateLxStatus(lx.id, RuntimeState.disabled, "已停用")
+                    await updateLxStatus(lx.id, .disabled, "已停用")
                     continue
                 }
                 group.addTask { [weak self] in
@@ -81,47 +193,56 @@ final class PluginManager {
                 }
             }
         }
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
     }
 
     func retryPlugin(_ pluginId: String, accounts: [AccountRecord]) async {
-        guard let record = installedPlugins.first(where: { $0.manifest.id == pluginId }) else { return }
+        guard let record = await MainActor.run(body: { self.installedPlugins.first(where: { $0.manifest.id == pluginId }) }) else { return }
         await startPlugin(record, accounts: accounts)
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
     }
 
     func retryLx(_ lxId: String) async {
-        guard let record = installedLxScripts.first(where: { $0.id == lxId }) else { return }
+        guard let record = await MainActor.run(body: { self.installedLxScripts.first(where: { $0.id == lxId }) }) else { return }
         await startLx(record)
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
     }
 
     func setPluginEnabled(_ pluginId: String, enabled: Bool, accounts: [AccountRecord]) async {
-        guard let idx = installedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) else { return }
-        installedPlugins[idx].enabled = enabled
-        prefs.savePlugins(installedPlugins)
+        let target: InstalledPluginRecord? = await MainActor.run {
+            guard let idx = self.installedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) else { return nil }
+            self.installedPlugins[idx].enabled = enabled
+            self.prefs.savePlugins(self.installedPlugins)
+            return self.installedPlugins[idx]
+        }
+        guard let rec = target else { return }
         if enabled {
-            await startPlugin(installedPlugins[idx], accounts: accounts)
+            await startPlugin(rec, accounts: accounts)
         } else {
             pluginRuntimes.removeValue(forKey: pluginId)?.dispose()
-            updatePluginStatus(pluginId, .disabled, "已停用")
+            await updatePluginStatus(pluginId, .disabled, "已停用")
         }
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
     }
 
     func setLxEnabled(_ lxId: String, enabled: Bool) async {
-        guard let idx = installedLxScripts.firstIndex(where: { $0.id == lxId }) else { return }
-        installedLxScripts[idx].enabled = enabled
-        prefs.saveLxScripts(installedLxScripts)
+        let target: LxScriptRecord? = await MainActor.run {
+            guard let idx = self.installedLxScripts.firstIndex(where: { $0.id == lxId }) else { return nil }
+            self.installedLxScripts[idx].enabled = enabled
+            self.prefs.saveLxScripts(self.installedLxScripts)
+            return self.installedLxScripts[idx]
+        }
+        guard let rec = target else { return }
         if enabled {
-            await startLx(installedLxScripts[idx])
+            await startLx(rec)
         } else {
             lxRuntimes.removeValue(forKey: lxId)?.dispose()
-            updateLxStatus(lxId, .disabled, "已停用")
+            await updateLxStatus(lxId, .disabled, "已停用")
         }
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
     }
 
+    @MainActor
     func removePlugin(_ pluginId: String) {
         pluginRuntimes.removeValue(forKey: pluginId)?.dispose()
         if let idx = installedPlugins.firstIndex(where: { $0.manifest.id == pluginId }) {
@@ -130,9 +251,11 @@ final class PluginManager {
             prefs.savePlugins(installedPlugins)
         }
         pluginStatuses.removeValue(forKey: pluginId)
+        availableUpdates.removeAll { $0.pluginId == pluginId }
         rebuildPlatforms()
     }
 
+    @MainActor
     func removeLx(_ lxId: String) {
         lxRuntimes.removeValue(forKey: lxId)?.dispose()
         if let idx = installedLxScripts.firstIndex(where: { $0.id == lxId }) {
@@ -143,6 +266,8 @@ final class PluginManager {
         lxStatuses.removeValue(forKey: lxId)
         rebuildPlatforms()
     }
+
+    // MARK: - Install
 
     func installPluginZipData(_ data: Data, sourceUrl: String = "", accounts: [AccountRecord] = []) async throws -> InstalledPluginRecord {
         let unpacked = try PluginManifestValidator.unpackCodaPlugin(data)
@@ -161,17 +286,18 @@ final class PluginManager {
             sourceUrl: sourceUrl,
             installedAt: Int64(Date().timeIntervalSince1970 * 1000)
         )
-        installedPlugins.removeAll { $0.manifest.id == record.manifest.id }
-        installedPlugins.append(record)
-        prefs.savePlugins(installedPlugins)
-
+        await MainActor.run {
+            self.installedPlugins.removeAll { $0.manifest.id == record.manifest.id }
+            self.installedPlugins.append(record)
+            self.prefs.savePlugins(self.installedPlugins)
+        }
         await startPlugin(record, accounts: accounts)
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
         return record
     }
 
     func installLxScriptSource(_ code: String, fallbackName: String = "自定义音源", sourceUrl: String = "") async throws -> LxScriptRecord {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.stripBom(code).trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > 20 else {
             throw HostCryptoError.invalidInput("洛雪音源脚本内容过短或为空")
         }
@@ -192,49 +318,49 @@ final class PluginManager {
             sourceUrl: sourceUrl,
             installedAt: Int64(Date().timeIntervalSince1970 * 1000)
         )
-        installedLxScripts.removeAll { $0.id == record.id }
-        installedLxScripts.append(record)
-        prefs.saveLxScripts(installedLxScripts)
-
+        await MainActor.run {
+            self.installedLxScripts.removeAll { $0.id == record.id }
+            self.installedLxScripts.append(record)
+            self.prefs.saveLxScripts(self.installedLxScripts)
+        }
         await startLx(record)
-        rebuildPlatforms()
+        await MainActor.run { self.rebuildPlatforms() }
         return record
     }
 
-    func importFromUrl(_ rawUrl: String, accounts: [AccountRecord]) async throws -> String {
+    /// 识别 URL 类型：ZIP 直接安装、索引源仅订阅并拉取列表（不强行全装）、脚本按洛雪安装。
+    func importFromUrl(_ rawUrl: String, accounts: [AccountRecord]) async throws -> (message: String, fetchedIndex: [PluginSourceIndexItem]?) {
         let urlStr = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (data, _) = try await netProvider.downloadData(url: urlStr)
-        // 检查是否为 ZIP (.codaplugin)
+        let (data, _) = try await netProvider.downloadData(url: urlStr, timeoutSec: 30)
         if data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B {
             let rec = try await installPluginZipData(data, sourceUrl: urlStr, accounts: accounts)
-            return "已安装插件：\(rec.manifest.name) v\(rec.manifest.version)"
+            return ("已安装插件：\(rec.manifest.name) v\(rec.manifest.version)", nil)
         }
-        let text = String(decoding: data, as: UTF8.self)
-        // 检查是否为插件源索引 JSON
+        let text = Self.stripBom(String(decoding: data, as: UTF8.self))
         let indexItems = PluginManifestValidator.parsePluginIndex(text)
         if !indexItems.isEmpty {
-            var count = 0
-            for item in indexItems {
-                if let (pkgData, _) = try? await netProvider.downloadData(url: item.url),
-                   pkgData.count >= 4 && pkgData[0] == 0x50 && pkgData[1] == 0x4B {
-                    if (try? await installPluginZipData(pkgData, sourceUrl: item.url, accounts: accounts)) != nil {
-                        count += 1
-                    }
-                }
-            }
-            if count > 0 { return "已从索引源安装 \(count) 个插件" }
+            await MainActor.run { self.addPluginSource(urlStr) }
+            return ("已拉取插件源目录（共 \(indexItems.count) 个），请自行选择安装", indexItems)
         }
-        // 否则按洛雪音源脚本导入
         let rec = try await installLxScriptSource(text, fallbackName: (URL(string: urlStr)?.lastPathComponent ?? "网络音源"), sourceUrl: urlStr)
-        return "已导入洛雪音源：\(rec.name)"
+        return ("已导入洛雪音源：\(rec.name)", nil)
     }
 
     func markLxResolveResult(_ lxId: String, ok: Bool, detail: String = "") {
-        var st = lxStatuses[lxId] ?? PluginRuntimeStatus()
-        st.lastResolveOk = ok
-        if !detail.isEmpty { st.message = detail }
-        st.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        lxStatuses[lxId] = st
+        DispatchQueue.main.async {
+            var st = self.lxStatuses[lxId] ?? PluginRuntimeStatus()
+            st.lastResolveOk = ok
+            if !detail.isEmpty { st.message = detail }
+            st.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+            self.lxStatuses[lxId] = st
+        }
+    }
+
+    static func stripBom(_ text: String) -> String {
+        if text.hasPrefix("\u{FEFF}") {
+            return String(text.dropFirst())
+        }
+        return text
     }
 
     // MARK: - Internal
@@ -242,10 +368,10 @@ final class PluginManager {
     private func startPlugin(_ record: InstalledPluginRecord, accounts: [AccountRecord]) async {
         let pid = record.manifest.id
         pluginRuntimes.removeValue(forKey: pid)?.dispose()
-        updatePluginStatus(pid, .loading, "正在激活…")
+        await updatePluginStatus(pid, .loading, "正在激活…")
 
         guard let script = try? String(contentsOfFile: record.scriptPath, encoding: .utf8) else {
-            updatePluginStatus(pid, .error, "找不到插件主脚本文件")
+            await updatePluginStatus(pid, .error, "找不到插件主脚本文件")
             return
         }
         let localesPath = (record.scriptPath as NSString).deletingLastPathComponent + "/locales.json"
@@ -253,7 +379,7 @@ final class PluginManager {
 
         let rt = PluginRuntime(
             manifest: record.manifest,
-            scriptSource: script,
+            scriptSource: Self.stripBom(script),
             localesJson: localesJson,
             sandboxHost: sandboxHost,
             netProvider: netProvider,
@@ -265,9 +391,8 @@ final class PluginManager {
             try await rt.activate(timeoutSec: 15)
             pluginRuntimes[pid] = rt
             let ids = rt.listSourceIds()
-            updatePluginStatus(pid, .active, "运行中 · \(ids.count) 个平台", sourceCount: ids.count)
+            await updatePluginStatus(pid, .active, "运行中 · \(ids.count) 个平台", sourceCount: ids.count)
 
-            // 后台异步恢复账号会话，不阻塞首页上屏
             for sid in ids {
                 if let acc = accounts.first(where: { $0.provider == sid }),
                    !acc.credentialsJson.isEmpty,
@@ -279,24 +404,24 @@ final class PluginManager {
             }
         } catch {
             rt.dispose()
-            updatePluginStatus(pid, .error, error.localizedDescription)
+            await updatePluginStatus(pid, .error, error.localizedDescription)
         }
     }
 
     private func startLx(_ record: LxScriptRecord) async {
         lxRuntimes.removeValue(forKey: record.id)?.dispose()
-        updateLxStatus(record.id, .loading, "正在初始化…")
+        await updateLxStatus(record.id, .loading, "正在初始化…")
 
         guard let code = try? String(contentsOfFile: record.scriptPath, encoding: .utf8) else {
-            updateLxStatus(record.id, .error, "找不到音源脚本文件")
+            await updateLxStatus(record.id, .error, "找不到音源脚本文件")
             return
         }
-        let rt = LxRuntime(id: record.id, code: code, sandboxHost: sandboxHost, netProvider: netProvider)
+        let rt = LxRuntime(id: record.id, code: Self.stripBom(code), sandboxHost: sandboxHost, netProvider: netProvider)
         do {
-            try await rt.initialize(timeoutSec: 10)
+            try await rt.initialize(timeoutSec: 12)
             lxRuntimes[record.id] = rt
             let summary = rt.platformsSummary()
-            updateLxStatus(
+            await updateLxStatus(
                 record.id,
                 .active,
                 summary.isEmpty ? "已就绪" : "已就绪",
@@ -305,7 +430,7 @@ final class PluginManager {
             )
         } catch {
             rt.dispose()
-            updateLxStatus(record.id, .error, error.localizedDescription)
+            await updateLxStatus(record.id, .error, error.localizedDescription)
         }
     }
 
@@ -329,6 +454,7 @@ final class PluginManager {
         revision += 1
     }
 
+    @MainActor
     private func updatePluginStatus(_ id: String, _ state: RuntimeState, _ msg: String, sourceCount: Int = 0) {
         pluginStatuses[id] = PluginRuntimeStatus(
             state: state,
@@ -338,6 +464,7 @@ final class PluginManager {
         )
     }
 
+    @MainActor
     private func updateLxStatus(_ id: String, _ state: RuntimeState, _ msg: String, sourceCount: Int = 0, platformsSummary: String = "") {
         lxStatuses[id] = PluginRuntimeStatus(
             state: state,

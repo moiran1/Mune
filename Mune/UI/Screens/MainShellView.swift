@@ -114,6 +114,10 @@ struct MainShellView: View {
                 }
 
                 // 全局居中弹窗层 zIndex(40)
+                if let song = app.actionSheetSong {
+                    SongActionModal(song: song, app: app) { app.actionSheetSong = nil }
+                        .zIndex(40)
+                }
                 if let song = app.playlistPickerSong {
                     PlaylistPickerModal(song: song, app: app) { app.playlistPickerSong = nil }
                         .zIndex(40)

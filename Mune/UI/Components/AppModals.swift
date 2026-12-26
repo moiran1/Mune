@@ -133,81 +133,405 @@ struct PlaylistPickerModal: View {
     }
 }
 
-/// 推荐口味与歌单参考/去重设置弹窗
-struct TasteSettingsModal: View {
+/// 全站统一歌曲更多操作菜单（对齐鸿蒙版：下一首、红心、加歌单、下载、查看歌手、查看专辑、不感兴趣）
+struct SongActionModal: View {
+    let song: Song
     let app: AppRuntime
     let onDismiss: () -> Void
 
-    @State private var draft: TastePreferenceConfig
     @Environment(\.munePalette) private var palette
 
-    init(app: AppRuntime, onDismiss: @escaping () -> Void) {
-        self.app = app
-        self.onDismiss = onDismiss
-        _draft = State(initialValue: app.tasteConfig)
-    }
-
     var body: some View {
-        MuneCenteredModal(title: "推荐口味与歌单设置", onDismiss: onDismiss) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("数据源权重")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(palette.textSecondary)
-                    Toggle("参考本地「我喜欢」", isOn: $draft.includeLocalLiked)
-                    Toggle("过滤已红心歌曲（去重）", isOn: $draft.dedupLocalLiked)
-                    Toggle("参考听歌统计高频艺人", isOn: $draft.useListeningStats)
+        let liked = app.isLiked(song)
+        let firstArtist = song.artists.first { ($0.id?.isEmpty == false) || !$0.name.isEmpty }
+        let albumId = song.album?.id
+        let albumName = song.album?.name ?? ""
 
-                    if !app.localPlaylists.isEmpty {
-                        Divider().opacity(0.25)
-                        Text("本地歌单逐个控制（参考 / 去重）")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(palette.textSecondary)
-                        ForEach(app.localPlaylists) { pl in
-                            HStack {
-                                Text(pl.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(palette.textPrimary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Toggle("参考", isOn: Binding(
-                                    get: {
-                                        draft.localPlaylistSeedMode == "all" ||
-                                            (draft.localPlaylistSeedMode == "selected" && draft.selectedLocalSeedPlaylistIds.contains(pl.id))
-                                    },
-                                    set: { on in
-                                        draft.localPlaylistSeedMode = "selected"
-                                        var set = Set(draft.selectedLocalSeedPlaylistIds)
-                                        if on { set.insert(pl.id) } else { set.remove(pl.id) }
-                                        draft.selectedLocalSeedPlaylistIds = Array(set)
+        MuneCenteredModal(title: "歌曲操作", onDismiss: onDismiss) {
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    MuneArtwork(urlString: song.coverUrl, size: 48, cornerRadius: 10)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(song.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            MunePlatformBadge(provider: song.provider)
+                            Text(song.artistText.isEmpty ? "未知歌手" : song.artistText)
+                                .font(.caption)
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+
+                Divider().opacity(0.22)
+
+                VStack(spacing: 2) {
+                    actionRow(icon: "text.line.first.and.arrowtriangle.forward", title: "下一首播放") {
+                        app.player.enqueueNext(song)
+                        onDismiss()
+                    }
+                    actionRow(icon: liked ? "heart.fill" : "heart", title: liked ? "取消喜欢" : "我喜欢", tint: liked ? palette.accent : nil) {
+                        app.toggleLike(song)
+                        onDismiss()
+                    }
+                    actionRow(icon: "plus.rectangle.on.folder", title: "添加到歌单") {
+                        onDismiss()
+                        app.playlistPickerSong = song
+                    }
+                    actionRow(icon: "arrow.down.circle", title: "下载到本地") {
+                        app.downloadSong(song)
+                        onDismiss()
+                    }
+                    if let artist = firstArtist {
+                        actionRow(icon: "person.circle", title: "查看歌手：\(artist.name)") {
+                            onDismiss()
+                            app.showNowPlaying = false
+                            if let aid = artist.id, !aid.isEmpty {
+                                app.pushDetail(.artist(Artist(id: aid, provider: song.provider, name: artist.name, coverUrl: artist.coverUrl)))
+                            } else {
+                                Task {
+                                    if let plat = app.pluginManager.platform(for: song.provider) {
+                                        let hits = await plat.searchArtists(artist.name, limit: 3)
+                                        if let hit = hits.first {
+                                            await MainActor.run { app.pushDetail(.artist(hit)) }
+                                            return
+                                        }
                                     }
-                                ))
-                                .labelsHidden()
-                                .tint(palette.accent)
+                                    app.showToast("未找到该歌手详情")
+                                }
                             }
                         }
                     }
-
-                    HStack(spacing: 10) {
-                        Button("恢复默认") {
-                            draft = TastePreferenceConfig()
-                        }
-                        .buttonStyle(.bordered)
-                        Spacer()
-                        Button("保存生效") {
-                            app.saveTasteConfig(draft)
-                            app.showToast("已保存推荐口味设置")
+                    if let aid = albumId, !aid.isEmpty, !albumName.isEmpty {
+                        actionRow(icon: "square.stack", title: "查看专辑：\(albumName)") {
                             onDismiss()
+                            app.showNowPlaying = false
+                            app.pushDetail(.album(Album(id: aid, provider: song.provider, title: albumName, coverUrl: song.coverUrl, artists: song.artists)))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(palette.accent)
                     }
-                    .padding(.top, 8)
+                    actionRow(icon: "hand.thumbsdown", title: "不感兴趣（不再推荐）", tint: palette.warning) {
+                        app.dislikeSong(song)
+                        onDismiss()
+                    }
                 }
-                .padding(18)
+                .padding(.vertical, 8)
             }
-            .frame(maxHeight: 420)
         }
+    }
+
+    private func actionRow(icon: String, title: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 17))
+                    .foregroundStyle(tint ?? palette.textPrimary)
+                    .frame(width: 26)
+                Text(title)
+                    .font(.system(size: 15))
+                    .foregroundStyle(tint ?? palette.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(palette.textTertiary)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 推荐口味与歌单设置弹窗（3 分段 Tab：数据源 / 歌单精细控制 / 召回平台）
+struct TasteSettingsModal: View {
+    let app: AppRuntime
+    let onDismiss: () -> Void
+    var onSaved: (() -> Void)? = nil
+
+    @State private var draft: TastePreferenceConfig
+    @State private var activeTab = 0
+    @State private var platformPlaylists: [Playlist] = []
+    @State private var platformLoading = false
+    @State private var expandedProviders = Set<String>()
+    @Environment(\.munePalette) private var palette
+
+    init(app: AppRuntime, onDismiss: @escaping () -> Void, onSaved: (() -> Void)? = nil) {
+        self.app = app
+        self.onDismiss = onDismiss
+        self.onSaved = onSaved
+        _draft = State(initialValue: app.tasteConfig)
+    }
+
+    private var recallPlatforms: [ScriptPlatform] {
+        app.pluginManager.activePlatforms.filter { $0.canSearch() }
+    }
+
+    private var groupedPlatformPlaylists: [(provider: String, items: [Playlist])] {
+        var map: [String: [Playlist]] = [:]
+        var order: [String] = []
+        for pl in platformPlaylists {
+            if map[pl.provider] == nil {
+                map[pl.provider] = []
+                order.append(pl.provider)
+            }
+            map[pl.provider]?.append(pl)
+        }
+        return order.map { ($0, map[$0] ?? []) }
+    }
+
+    var body: some View {
+        MuneCenteredModal(title: "推荐口味与筛选设置", onDismiss: onDismiss) {
+            VStack(spacing: 10) {
+                Picker("", selection: $activeTab) {
+                    Text("数据源").tag(0)
+                    Text("歌单控制").tag(1)
+                    Text("召回平台").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if activeTab == 0 {
+                            sourceTabContent
+                        } else if activeTab == 1 {
+                            playlistControlTabContent
+                        } else {
+                            recallPlatformTabContent
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                }
+                .frame(maxHeight: 360)
+
+                Text(LocalTasteRecommender.formatSummary(
+                    config: draft,
+                    localPlaylistCount: app.localPlaylists.count,
+                    platformPlaylistCount: platformPlaylists.count,
+                    recallPlatformCount: recallPlatforms.count
+                ))
+                .font(.caption2)
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+                .padding(.horizontal, 16)
+
+                HStack(spacing: 10) {
+                    Button("恢复默认") {
+                        draft = TastePreferenceConfig()
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                    Button("保存并刷新") {
+                        app.saveTasteConfig(draft)
+                        app.showToast("已保存推荐口味设置")
+                        onSaved?()
+                        onDismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+        }
+        .task {
+            await loadPlatformPlaylists()
+        }
+    }
+
+    private var sourceTabContent: some View {
+        let inferred = LocalTasteRecommender.inferPreset(from: draft)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("快捷模式")
+                .font(.subheadline.bold())
+                .foregroundStyle(palette.textSecondary)
+            HStack(spacing: 8) {
+                ForEach(TastePresetMode.allCases) { mode in
+                    let active = inferred == mode
+                    Button {
+                        draft = LocalTasteRecommender.config(for: mode, current: draft)
+                    } label: {
+                        Text(mode.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active ? .white : palette.textPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(active ? palette.accent : palette.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().opacity(0.25)
+            Toggle("参考本地「我喜欢」（\(app.likedSongs.count) 首）", isOn: $draft.includeLocalLiked)
+            Toggle("去重本地「我喜欢」", isOn: $draft.dedupLocalLiked)
+            Divider().opacity(0.25)
+            Toggle("参考已登录平台红心", isOn: $draft.includePlatformLiked)
+            Toggle("去重已登录平台红心", isOn: $draft.dedupPlatformLiked)
+            Divider().opacity(0.25)
+            Toggle("参考听歌统计高频艺人", isOn: $draft.useListeningStats)
+        }
+        .font(.subheadline)
+    }
+
+    private var playlistControlTabContent: some View {
+        let allLocalIds = app.localPlaylists.map(\.id)
+        let allPlatKeys = platformPlaylists.map(\.stableKey)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("本地歌单（左参考 / 右去重）")
+                .font(.subheadline.bold())
+                .foregroundStyle(palette.textSecondary)
+            if app.localPlaylists.isEmpty {
+                Text("暂无本地歌单").font(.caption).foregroundStyle(palette.textTertiary)
+            } else {
+                ForEach(app.localPlaylists) { pl in
+                    let seedOn = LocalTasteRecommender.isItemSelected(mode: draft.localPlaylistSeedMode, selectedIds: draft.selectedLocalSeedPlaylistIds, itemId: pl.id)
+                    let dedupOn = LocalTasteRecommender.isItemSelected(mode: draft.localPlaylistDedupMode, selectedIds: draft.selectedLocalDedupPlaylistIds, itemId: pl.id)
+                    HStack(spacing: 8) {
+                        Text(pl.title).font(.caption).foregroundStyle(palette.textPrimary).lineLimit(1)
+                        Spacer()
+                        chipToggle("参考", active: seedOn) {
+                            let res = LocalTasteRecommender.toggleSelection(currentMode: draft.localPlaylistSeedMode, currentIds: draft.selectedLocalSeedPlaylistIds, allIds: allLocalIds, togglingId: pl.id, enabled: !seedOn)
+                            draft.localPlaylistSeedMode = res.mode
+                            draft.selectedLocalSeedPlaylistIds = res.ids
+                        }
+                        chipToggle("去重", active: dedupOn) {
+                            let res = LocalTasteRecommender.toggleSelection(currentMode: draft.localPlaylistDedupMode, currentIds: draft.selectedLocalDedupPlaylistIds, allIds: allLocalIds, togglingId: pl.id, enabled: !dedupOn)
+                            draft.localPlaylistDedupMode = res.mode
+                            draft.selectedLocalDedupPlaylistIds = res.ids
+                        }
+                    }
+                }
+            }
+
+            Divider().opacity(0.25)
+            Text("平台歌单（按平台折叠）")
+                .font(.subheadline.bold())
+                .foregroundStyle(palette.textSecondary)
+            if platformLoading {
+                ProgressView("正在拉取已登录平台歌单…").font(.caption)
+            } else if groupedPlatformPlaylists.isEmpty {
+                Text("暂无已登录平台歌单").font(.caption).foregroundStyle(palette.textTertiary)
+            } else {
+                ForEach(groupedPlatformPlaylists, id: \.provider) { group in
+                    let expanded = expandedProviders.contains(group.provider)
+                    DisclosureGroup(
+                        isExpanded: Binding(
+                            get: { expanded },
+                            set: { on in
+                                if on { expandedProviders.insert(group.provider) }
+                                else { expandedProviders.remove(group.provider) }
+                            }
+                        )
+                    ) {
+                        ForEach(group.items) { pl in
+                            let seedOn = LocalTasteRecommender.isItemSelected(mode: draft.platformPlaylistSeedMode, selectedIds: draft.selectedPlatformSeedPlaylistKeys, itemId: pl.stableKey)
+                            let dedupOn = LocalTasteRecommender.isItemSelected(mode: draft.platformPlaylistDedupMode, selectedIds: draft.selectedPlatformDedupPlaylistKeys, itemId: pl.stableKey)
+                            HStack(spacing: 8) {
+                                Text(pl.title).font(.caption).foregroundStyle(palette.textPrimary).lineLimit(1)
+                                Spacer()
+                                chipToggle("参考", active: seedOn) {
+                                    let res = LocalTasteRecommender.toggleSelection(currentMode: draft.platformPlaylistSeedMode, currentIds: draft.selectedPlatformSeedPlaylistKeys, allIds: allPlatKeys, togglingId: pl.stableKey, enabled: !seedOn)
+                                    draft.platformPlaylistSeedMode = res.mode
+                                    draft.selectedPlatformSeedPlaylistKeys = res.ids
+                                }
+                                chipToggle("去重", active: dedupOn) {
+                                    let res = LocalTasteRecommender.toggleSelection(currentMode: draft.platformPlaylistDedupMode, currentIds: draft.selectedPlatformDedupPlaylistKeys, allIds: allPlatKeys, togglingId: pl.stableKey, enabled: !dedupOn)
+                                    draft.platformPlaylistDedupMode = res.mode
+                                    draft.selectedPlatformDedupPlaylistKeys = res.ids
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            MunePlatformBadge(provider: group.provider)
+                            Text("\(PlatformBrandHelper.displayName(for: group.provider))（\(group.items.count)）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var recallPlatformTabContent: some View {
+        let allIds = recallPlatforms.map(\.sourceId)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("召回来源平台")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Button("全选") {
+                    draft.recallPlatformMode = "all"
+                    draft.selectedRecallPlatformIds = []
+                }
+                .font(.caption)
+            }
+            if recallPlatforms.isEmpty {
+                Text("请先在「设置 → 插件」中启用支持搜索的平台插件。")
+                    .font(.caption)
+                    .foregroundStyle(palette.textTertiary)
+            } else {
+                ForEach(recallPlatforms, id: \.sourceId) { plat in
+                    let on = LocalTasteRecommender.isItemSelected(mode: draft.recallPlatformMode, selectedIds: draft.selectedRecallPlatformIds, itemId: plat.sourceId)
+                    Button {
+                        let res = LocalTasteRecommender.toggleSelection(currentMode: draft.recallPlatformMode, currentIds: draft.selectedRecallPlatformIds, allIds: allIds, togglingId: plat.sourceId, enabled: !on)
+                        draft.recallPlatformMode = res.mode
+                        draft.selectedRecallPlatformIds = res.ids
+                    } label: {
+                        HStack {
+                            MunePlatformBadge(provider: plat.sourceId)
+                            Text(PlatformBrandHelper.displayName(for: plat.sourceId))
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textPrimary)
+                            Spacer()
+                            Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(on ? palette.accent : palette.textTertiary)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func chipToggle(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.caption2.bold())
+                .foregroundStyle(active ? .white : palette.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(active ? palette.accent : palette.surfaceElevated))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func loadPlatformPlaylists() async {
+        let eligible = app.pluginManager.activePlatforms.filter { $0.hasMember("library@1", "getUserPlaylists") }
+        guard !eligible.isEmpty else { return }
+        platformLoading = true
+        var list: [Playlist] = []
+        for plat in eligible {
+            let pls = await plat.getUserPlaylists()
+            list.append(contentsOf: pls)
+        }
+        platformPlaylists = list
+        platformLoading = false
     }
 }
 

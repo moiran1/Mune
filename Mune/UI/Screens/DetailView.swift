@@ -95,7 +95,7 @@ struct DetailView: View {
                                                     app.player.playQueue(filtered, startIndex: idx)
                                                 }
                                             },
-                                            onMore: multiSelectMode ? nil : { app.playlistPickerSong = song }
+                                            onMore: multiSelectMode ? nil : { app.actionSheetSong = song }
                                         )
                                     }
                                 }

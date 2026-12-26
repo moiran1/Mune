@@ -13,9 +13,9 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "Release 标签（默认 v0.1.0）"
+        description: "Release 标签（默认 v0.2.0）"
         required: false
-        default: "v0.1.0"
+        default: "v0.2.0"
         type: string
       release_notes:
         description: "自定义 Release 说明（留空则自动从 CHANGELOG.md 提取）"
@@ -115,8 +115,11 @@ jobs:
             Mune/Core/App/LocalTasteRecommender.swift \
             Mune/Core/Player/LyricParser.swift \
             Mune/Core/Player/LyricClock.swift \
+            Mune/Core/Player/PlaybackSliderMath.swift \
+            Mune/Core/Player/AudioCacheManager.swift \
             Mune/Core/Player/SourceSwitcher.swift \
             Mune/Core/Plugins/PluginManifestValidator.swift \
+            Mune/Core/Plugins/PluginUpdateChecker.swift \
             Mune/Core/Plugins/PluginRuntime.swift \
             Mune/Core/Plugins/LxRuntime.swift \
             Mune/Core/Plugins/ScriptPlatform.swift \
@@ -174,7 +177,7 @@ jobs:
           RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
         run: |
           set -e
-          TAG="${RELEASE_TAG:-v0.1.0}"
+          TAG="${RELEASE_TAG:-v0.2.0}"
           NOTES_FILE="/tmp/release-notes.md"
           if [ -n "$RELEASE_NOTES_INPUT" ]; then
             printf '%s\n' "$RELEASE_NOTES_INPUT" > "$NOTES_FILE"

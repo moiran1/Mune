@@ -96,7 +96,7 @@ struct SearchView: View {
                                 isCurrent: app.player.ui.currentSong?.stableKey == song.stableKey,
                                 hideBadge: hideBadge,
                                 onTap: { app.player.playQueue(songs, startIndex: idx) },
-                                onMore: { app.playlistPickerSong = song }
+                                onMore: { app.actionSheetSong = song }
                             )
                         }
                     } else if typeTab == 1 {

@@ -5,36 +5,47 @@ struct FluidAmbientBackground: View {
     let fallbackAccent: Color
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(hex: 0x0B0E17), Color(hex: 0x121626), Color(hex: 0x080A10)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            if let raw = coverUrl, let url = URL(string: raw), !raw.isEmpty {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .scaleEffect(1.35)
-                            .blur(radius: 65)
-                            .opacity(0.55)
-                            .clipped()
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(
+                    colors: [Color(hex: 0x0B0E17), Color(hex: 0x121626), Color(hex: 0x080A10)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .frame(width: geo.size.width, height: geo.size.height)
+
+                if let raw = coverUrl, let url = URL(string: raw), !raw.isEmpty {
+                    AsyncImage(url: url) { phase in
+                        if case .success(let image) = phase {
+                            image
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .scaleEffect(1.32)
+                                .blur(radius: 60)
+                                .opacity(0.55)
+                                .clipped()
+                        }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                } else {
+                    Circle()
+                        .fill(fallbackAccent.opacity(0.32))
+                        .frame(width: min(geo.size.width, 340), height: min(geo.size.width, 340))
+                        .blur(radius: 90)
+                        .offset(x: -40, y: -120)
                 }
-            } else {
-                Circle()
-                    .fill(fallbackAccent.opacity(0.32))
-                    .frame(width: 340, height: 340)
-                    .blur(radius: 90)
-                    .offset(x: -60, y: -140)
+
+                LinearGradient(
+                    colors: [Color.black.opacity(0.25), Color.black.opacity(0.45), Color.black.opacity(0.75)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(width: geo.size.width, height: geo.size.height)
             }
-            LinearGradient(
-                colors: [Color.black.opacity(0.25), Color.black.opacity(0.45), Color.black.opacity(0.72)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
     }

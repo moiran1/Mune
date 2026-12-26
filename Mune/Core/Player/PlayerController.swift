@@ -54,6 +54,7 @@ final class PlayerController {
     private var player: AVPlayer?
     private var activeLoader: MuneResourceLoader?
     private var timeObserver: Any?
+    private var itemStatusObs: NSKeyValueObservation?
     private var itemEndObserver: NSObjectProtocol?
     private var itemFailObserver: NSObjectProtocol?
     private var lyricTimer: Timer?
@@ -67,6 +68,9 @@ final class PlayerController {
     private var queuedSeekMs: Int64?
     private var lastWatchdogPosMs: Int64 = 0
     private var lastWatchdogAdvanceAt = Date()
+    private var itemStartedAt = Date()
+    private var currentPlainStream: ResolvedAudioStream?
+    private var backgroundCacheScheduled = false
     private var trackedPlayCountSent = false
     private var accumulatedListenMs: Int64 = 0
     private var lastListenTickAt = Date()
@@ -201,7 +205,9 @@ final class PlayerController {
 
     func togglePlayPause() {
         guard let song = ui.currentSong else { return }
-        if player == nil {
+        if player == nil || ui.status == .error {
+            currentTrackBlacklist.removeAll()
+            sameSourceRetried = false
             startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
             return
         }
@@ -409,6 +415,9 @@ final class PlayerController {
         lastListenTickAt = Date()
         lastWatchdogPosMs = seekToMs
         lastWatchdogAdvanceAt = Date()
+        itemStartedAt = Date()
+        currentPlainStream = nil
+        backgroundCacheScheduled = false
         currentArtwork = nil
 
         ui.status = .loading
@@ -423,7 +432,7 @@ final class PlayerController {
         updateNowPlayingInfo()
         fetchArtworkIfNeeded(for: song)
 
-        // 先读取缓存歌词实现 0 延迟上屏
+        // 先读取缓存歌词实现 0 延迟上屏，并立刻并发拉取歌词（绝不等待取链！）
         if let cachedLrc = sourceSwitcher.getCachedLyrics(songKey: song.stableKey) {
             ui.currentLyrics = cachedLrc
             ui.lyricLines = cachedLrc.lines
@@ -431,6 +440,7 @@ final class PlayerController {
             ui.currentLyrics = nil
             ui.lyricLines = []
         }
+        loadLyricsAsync(for: song, generation: gen)
 
         beginBgTask()
         Task { [weak self] in
@@ -445,7 +455,6 @@ final class PlayerController {
                     self.playLocalFile(localUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
                     self.endBgTask()
                 }
-                self.loadLyricsAsync(for: song, generation: gen)
                 return
             }
 
@@ -455,10 +464,10 @@ final class PlayerController {
                 await MainActor.run {
                     guard self.loadGeneration == gen else { return }
                     self.ui.activeSourceLabel = "缓存命中"
+                    self.onLog("info", "[\(song.title)] 命中本地缓存")
                     self.playLocalFile(cachedUrl, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
                     self.endBgTask()
                 }
-                self.loadLyricsAsync(for: song, generation: gen)
                 self.prefetchNextTrack()
                 return
             }
@@ -473,6 +482,9 @@ final class PlayerController {
             ) else {
                 await MainActor.run {
                     guard self.loadGeneration == gen else { return }
+                    self.cleanupPlayerObservers()
+                    self.player?.pause()
+                    self.player = nil
                     self.ui.status = .error
                     self.ui.errorMessage = "未找到可用音源，请检查插件或洛雪音源脚本"
                     self.progress.isBuffering = false
@@ -488,7 +500,6 @@ final class PlayerController {
                 self.prepareAndPlay(stream: stream, song: song, seekToMs: seekToMs, autoPlay: autoPlay, generation: gen)
                 self.endBgTask()
             }
-            self.loadLyricsAsync(for: song, generation: gen)
             self.prefetchNextTrack()
         }
     }
@@ -529,25 +540,15 @@ final class PlayerController {
         activeLoader?.invalidate()
         activeLoader = nil
 
-        let item: AVPlayerItem
-        if !stream.headers.isEmpty || prefs.streamCacheEnabled {
-            if let rewritten = MuneResourceLoader.rewriteUrl(url) {
-                let loader = MuneResourceLoader(
-                    originalUrl: url,
-                    headers: stream.headers,
-                    cacheKey: cacheKey,
-                    cacheEnabled: prefs.streamCacheEnabled
-                )
-                let asset = AVURLAsset(url: rewritten)
-                asset.resourceLoader.setDelegate(loader, queue: DispatchQueue.global(qos: .userInitiated))
-                self.activeLoader = loader
-                item = AVPlayerItem(asset: asset)
-            } else {
-                item = AVPlayerItem(url: url)
-            }
-        } else {
-            item = AVPlayerItem(url: url)
+        // 明文在线流直走原生 AVURLAsset（通过 AVURLAssetHTTPHeaderFieldsKey 注入请求头），秒起播且兼容全部 CDN 与 Range 拖动
+        var reqHeaders = stream.headers
+        if !reqHeaders.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+            reqHeaders["User-Agent"] = defaultBrowserUserAgent
         }
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": reqHeaders])
+        let item = AVPlayerItem(asset: asset)
+        self.currentPlainStream = stream
+        self.backgroundCacheScheduled = false
 
         attachAndPlayItem(item, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
     }
@@ -556,6 +557,8 @@ final class PlayerController {
         cleanupPlayerObservers()
         activeLoader?.invalidate()
         activeLoader = nil
+        currentPlainStream = nil
+        backgroundCacheScheduled = true
         let item = AVPlayerItem(url: fileUrl)
         attachAndPlayItem(item, song: song, seekToMs: seekToMs, autoPlay: autoPlay)
     }
@@ -567,6 +570,36 @@ final class PlayerController {
         self.player = p
         self.seekInFlight = false
         self.queuedSeekMs = nil
+        self.itemStartedAt = Date()
+        self.lastWatchdogAdvanceAt = Date()
+        self.lastWatchdogPosMs = seekToMs
+
+        itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.player?.currentItem === observed else { return }
+                switch observed.status {
+                case .readyToPlay:
+                    let durSec = CMTimeGetSeconds(observed.duration)
+                    if durSec.isFinite && durSec > 0 {
+                        self.progress.durationMs = Int64(durSec * 1000)
+                    }
+                    self.progress.isBuffering = false
+                    if autoPlay && self.ui.status == .loading {
+                        self.player?.play()
+                        self.player?.rate = self.ui.playbackSpeed
+                        self.ui.status = .playing
+                        self.lastWatchdogAdvanceAt = Date()
+                        self.syncLyricClock(isPlaying: true, isBuffering: false)
+                    }
+                    self.updateNowPlayingInfo()
+                case .failed:
+                    let msg = observed.error?.localizedDescription ?? "音频加载失败"
+                    self.handlePlaybackFailure(song: song, reason: msg)
+                default:
+                    break
+                }
+            }
+        }
 
         itemEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             self?.next(userInitiated: false)
@@ -577,7 +610,7 @@ final class PlayerController {
         }
 
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 250, timescale: 1000), queue: .main) { [weak self] time in
-            guard let self = self, let curItem = self.player?.currentItem else { return }
+            guard let self = self, let curPlayer = self.player, let curItem = curPlayer.currentItem else { return }
             let sec = CMTimeGetSeconds(time)
             if sec.isFinite && sec >= 0 {
                 let posMs = Int64(sec * 1000)
@@ -588,18 +621,23 @@ final class PlayerController {
                 if durSec.isFinite && durSec > 0 {
                     self.progress.durationMs = Int64(durSec * 1000)
                 }
-                let buffering = self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let buffering = curPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self.progress.isBuffering = buffering
-                if self.ui.status == .playing || self.ui.status == .loading {
-                    if !buffering && posMs >= 0 {
-                        self.ui.status = .playing
-                    }
+                if curPlayer.timeControlStatus == .playing && (self.ui.status == .loading || self.ui.status == .playing) {
+                    self.ui.status = .playing
                 }
                 if let range = curItem.loadedTimeRanges.first?.timeRangeValue, self.progress.durationMs > 0 {
                     let loadedSec = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
                     if loadedSec.isFinite {
                         self.progress.bufferedFraction = min(1.0, max(0, loadedSec * 1000.0 / Double(self.progress.durationMs)))
                     }
+                }
+
+                // 边播边缓存：起播稳定 >= 2.5s 后后台静默落盘并刷新缓存统计
+                if self.prefs.streamCacheEnabled && !self.backgroundCacheScheduled && posMs >= 2_500,
+                   let stream = self.currentPlainStream {
+                    self.backgroundCacheScheduled = true
+                    self.scheduleBackgroundCache(song: song, stream: stream)
                 }
 
                 // 统计累计播放时长
@@ -616,13 +654,14 @@ final class PlayerController {
                 }
                 self.lastListenTickAt = now
 
-                // 看门狗：累计位移 >= 100ms 更新锚点；超时未推进触发恢复
+                // 看门狗：首帧加载宽容 20s，播放期停滞 14s，且先确认确实未在播放
                 if abs(posMs - self.lastWatchdogPosMs) >= 100 {
                     self.lastWatchdogPosMs = posMs
                     self.lastWatchdogAdvanceAt = now
-                } else if self.ui.status == .playing && !self.seekInFlight {
+                } else if self.ui.status == .playing && !self.seekInFlight && curPlayer.timeControlStatus != .playing {
                     let stalledSec = now.timeIntervalSince(self.lastWatchdogAdvanceAt)
-                    let threshold = buffering ? 12.0 : 15.0
+                    let ageSec = now.timeIntervalSince(self.itemStartedAt)
+                    let threshold = ageSec < 5 ? 20.0 : (buffering ? 14.0 : 16.0)
                     if stalledSec >= threshold {
                         self.onLog("warn", "[\(song.title)] 看门狗触发（停滞 \(Int(stalledSec))s），尝试恢复播放")
                         self.lastWatchdogAdvanceAt = now
@@ -640,22 +679,39 @@ final class PlayerController {
         if autoPlay {
             p.play()
             p.rate = ui.playbackSpeed
-            ui.status = .playing
+            ui.status = .loading
         } else {
             ui.status = .paused
         }
         updateNowPlayingInfo()
     }
 
+    private func scheduleBackgroundCache(song: Song, stream: ResolvedAudioStream) {
+        let key = AudioCacheManager.shared.cacheKey(for: song.stableKey, quality: ui.desiredQuality.apiValue)
+        guard AudioCacheManager.shared.cachedFileUrl(forKey: key) == nil else { return }
+        guard AudioCacheManager.shared.beginPrefetch(key: key) else { return }
+        let cleanUrl = ContentDecryption.stripFragmentUrl(stream.url)
+        Task.detached(priority: .utility) { [weak self] in
+            defer { AudioCacheManager.shared.endPrefetch(key: key) }
+            do {
+                let (data, http) = try await NativeNetProvider.shared.downloadData(url: cleanUrl, headers: stream.headers, timeoutSec: 90)
+                if let code = http?.statusCode, !(200...299).contains(code) { return }
+                guard data.count > 32_768 && data.count <= 120 * 1024 * 1024 else { return }
+                _ = try AudioCacheManager.shared.saveCachedAudio(data, forKey: key)
+                self?.onLog("info", "[\(song.title)] 已静默缓存（\(TimeFormatHelper.formatBytes(Int64(data.count)))）")
+            } catch {
+                self?.onLog("warn", "[\(song.title)] 静默缓存跳过：\(error.localizedDescription)")
+            }
+        }
+    }
+
     private func handlePlaybackFailure(song: Song, reason: String) {
         onLog("warn", "[\(song.title)] 播放异常（音源：\(ui.activeSourceLabel)）：\(reason)")
-        // 若已播 >= 3s 且未做同源重试，先同源原地续播 1 次
         if progress.positionMs >= 3000 && !sameSourceRetried {
             sameSourceRetried = true
             startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
             return
         }
-        // 否则拉黑当前音源并尝试切换备用音源
         if !ui.activeSourceLabel.isEmpty {
             currentTrackBlacklist.insert(ui.activeSourceLabel)
             sourceSwitcher.invalidateStream(songKey: song.stableKey, quality: ui.desiredQuality)
@@ -664,6 +720,9 @@ final class PlayerController {
             onToast("当前音源不可用，正在自动切换备用源…")
             startTrack(song, seekToMs: progress.positionMs, autoPlay: true)
         } else {
+            cleanupPlayerObservers()
+            player?.pause()
+            player = nil
             ui.status = .error
             ui.errorMessage = reason
             progress.isBuffering = false
@@ -683,18 +742,36 @@ final class PlayerController {
                 }
                 return
             }
-            // 跨平台兜底歌词搜索
-            for plat in self.pluginManager.activePlatforms where plat.sourceId != song.provider && plat.canSearch() {
-                let hits = await plat.searchSongs("\(song.title) \(song.artists.first?.name ?? "")", limit: 3)
-                if let best = hits.first(where: { SourceSwitcher.scoreMatch(original: song, candidate: $0) >= 75 }),
-                   let lrc = await plat.getLyrics(best), !lrc.lines.isEmpty {
-                    self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
-                    await MainActor.run {
-                        guard self.loadGeneration == gen else { return }
-                        self.ui.currentLyrics = lrc
-                        self.ui.lyricLines = lrc.lines
+            // 并发向其余支持搜索的平台竞速拉取歌词（谁先命中用谁）
+            let candidates = self.pluginManager.activePlatforms.filter { $0.sourceId != song.provider && $0.canSearch() }
+            guard !candidates.isEmpty else { return }
+            let query = "\(song.title) \(song.artists.first?.name ?? "")"
+            let found: LyricsData? = await withTaskGroup(of: LyricsData?.self) { group in
+                for plat in candidates {
+                    group.addTask {
+                        let hits = await plat.searchSongs(query, limit: 3)
+                        guard let best = hits.first(where: { SourceSwitcher.scoreMatch(original: song, candidate: $0) >= 70 }),
+                              let lrc = await plat.getLyrics(best),
+                              !lrc.lines.isEmpty else {
+                            return nil
+                        }
+                        return lrc
                     }
-                    return
+                }
+                for await result in group {
+                    if let hit = result {
+                        group.cancelAll()
+                        return hit
+                    }
+                }
+                return nil
+            }
+            if let lrc = found {
+                self.sourceSwitcher.putCachedLyrics(songKey: song.stableKey, lyrics: lrc)
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.ui.currentLyrics = lrc
+                    self.ui.lyricLines = lrc.lines
                 }
             }
         }
@@ -868,6 +945,8 @@ final class PlayerController {
     }
 
     private func cleanupPlayerObservers() {
+        itemStatusObs?.invalidate()
+        itemStatusObs = nil
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }

@@ -235,7 +235,7 @@ struct LibraryView: View {
                             filterText.isEmpty || $0.title.localizedCaseInsensitiveContains(filterText) || $0.artistText.localizedCaseInsensitiveContains(filterText)
                         }
                         ForEach(Array(songs.enumerated()), id: \.element.stableKey) { idx, song in
-                            MuneSongRow(song: song, onTap: { app.player.playQueue(songs, startIndex: idx) }, onMore: { app.playlistPickerSong = song })
+                            MuneSongRow(song: song, onTap: { app.player.playQueue(songs, startIndex: idx) }, onMore: { app.actionSheetSong = song })
                         }
                     case .downloads:
                         let items = app.downloads.filter {
@@ -246,7 +246,7 @@ struct LibraryView: View {
                         } else {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, rec in
                                 HStack {
-                                    MuneSongRow(song: rec.song, onTap: { app.player.playQueue(items.map(\.song), startIndex: idx) })
+                                    MuneSongRow(song: rec.song, onTap: { app.player.playQueue(items.map(\.song), startIndex: idx) }, onMore: { app.actionSheetSong = rec.song })
                                     Text(TimeFormatHelper.formatBytes(rec.sizeBytes))
                                         .font(.caption2).foregroundStyle(palette.textTertiary)
                                     Button(role: .destructive) {
@@ -273,7 +273,7 @@ struct LibraryView: View {
                                 .padding(.horizontal, 28)
                         } else {
                             ForEach(Array(songs.enumerated()), id: \.element.stableKey) { idx, song in
-                                MuneSongRow(song: song, onTap: { app.player.playQueue(songs, startIndex: idx) }, onMore: { app.playlistPickerSong = song })
+                                MuneSongRow(song: song, onTap: { app.player.playQueue(songs, startIndex: idx) }, onMore: { app.actionSheetSong = song })
                             }
                         }
                     case .albums:

@@ -6,6 +6,7 @@ struct HomeView: View {
 
     @State private var selectedPlatform: String = "all"
     @State private var playlists: [Playlist] = []
+    @State private var charts: [Playlist] = []
     @State private var songs: [Song] = []
     @State private var loading = false
     @State private var loadGeneration = 0
@@ -100,6 +101,42 @@ struct HomeView: View {
                             }
                         }
 
+                        if !charts.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("排行榜")
+                                    .font(.system(size: 19, weight: .bold))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .padding(.horizontal, 16)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(alignment: .top, spacing: 14) {
+                                        ForEach(charts.prefix(16)) { pl in
+                                            Button {
+                                                app.pushDetail(.playlist(pl))
+                                            } label: {
+                                                VStack(alignment: .leading, spacing: 8) {
+                                                    ZStack(alignment: .topLeading) {
+                                                        MuneArtwork(urlString: pl.coverUrl, size: 128, cornerRadius: 14)
+                                                        if !hideBadge {
+                                                            MunePlatformBadge(provider: pl.provider)
+                                                                .padding(7)
+                                                        }
+                                                    }
+                                                    Text(pl.title)
+                                                        .font(.system(size: 13, weight: .semibold))
+                                                        .foregroundStyle(palette.textPrimary)
+                                                        .lineLimit(1)
+                                                        .frame(width: 128, alignment: .leading)
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+
                         if !songs.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
@@ -122,7 +159,7 @@ struct HomeView: View {
                                             isCurrent: app.player.ui.currentSong?.stableKey == song.stableKey,
                                             hideBadge: hideBadge,
                                             onTap: { app.player.playQueue(songs, startIndex: idx) },
-                                            onMore: { app.playlistPickerSong = song }
+                                            onMore: { app.actionSheetSong = song }
                                         )
                                     }
                                 }
@@ -147,10 +184,15 @@ struct HomeView: View {
         .onChange(of: app.pluginManager.revision) { _, _ in
             Task { await loadFeed() }
         }
-        .onChange(of: selectedPlatform) { _, _ in
+        .onChange(of: selectedPlatform) { _, next in
+            app.prefs.savedHomePartition = next
             Task { await loadFeed() }
         }
         .task {
+            let saved = app.prefs.savedHomePartition
+            if !saved.isEmpty && selectedPlatform != saved && (saved == "all" || app.pluginManager.activePlatforms.contains(where: { $0.sourceId == saved })) {
+                selectedPlatform = saved
+            }
             if playlists.isEmpty && songs.isEmpty {
                 await loadFeed()
             }
@@ -214,20 +256,28 @@ struct HomeView: View {
             : platforms.filter { $0.sourceId == selectedPlatform }
 
         var plBuckets: [[Playlist]] = []
+        var chartBuckets: [[Playlist]] = []
         var songBuckets: [[Song]] = []
 
-        await withTaskGroup(of: HomeFeedData.self) { group in
+        await withTaskGroup(of: (HomeFeedData, [Playlist]).self) { group in
             for plat in targets {
-                group.addTask { await plat.getHomeFeed() }
+                group.addTask {
+                    async let feed = plat.getHomeFeed()
+                    async let top = plat.getToplists()
+                    return await (feed, top)
+                }
             }
-            for await feed in group {
+            for await (feed, top) in group {
                 if !feed.playlists.isEmpty { plBuckets.append(feed.playlists) }
                 if !feed.songs.isEmpty { songBuckets.append(feed.songs) }
+                if !top.isEmpty { chartBuckets.append(top) }
+                else if !feed.charts.isEmpty { chartBuckets.append(feed.charts) }
             }
         }
 
         guard gen == loadGeneration else { return }
         playlists = roundRobin(plBuckets, limit: 36)
+        charts = roundRobin(chartBuckets, limit: 20)
         songs = roundRobin(songBuckets, limit: 40)
         loading = false
     }

@@ -93,6 +93,21 @@ final class AppPreferences: @unchecked Sendable {
         set { save(newValue, key: "mune_priority_order") }
     }
 
+    var pluginSources: [String] {
+        get { load([String].self, key: "mune_plugin_sources") ?? [] }
+        set { save(newValue, key: "mune_plugin_sources") }
+    }
+
+    var savedHomePartition: String {
+        get { defaults.string(forKey: "mune_saved_home_partition") ?? "all" }
+        set { defaults.set(newValue, key: "mune_saved_home_partition") }
+    }
+
+    var autoCheckPluginUpdates: Bool {
+        get { defaults.object(forKey: "mune_auto_check_plugin_updates") as? Bool ?? true }
+        set { defaults.set(newValue, key: "mune_auto_check_plugin_updates") }
+    }
+
     var searchHistory: [String] {
         get { load([String].self, key: "mune_search_history") ?? [] }
         set { save(Array(newValue.prefix(20)), key: "mune_search_history") }

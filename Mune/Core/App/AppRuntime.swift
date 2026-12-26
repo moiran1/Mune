@@ -27,6 +27,9 @@ final class AppRuntime {
     var showTasteSettings: Bool = false
     var showDislikedSheet: Bool = false
     var playlistPickerSong: Song? = nil
+    var actionSheetSong: Song? = nil
+    var cacheSizeBytes: Int64 = 0
+    var cacheTrackCount: Int = 0
 
     // 业务集合
     var accounts: [AccountRecord] = []
@@ -36,6 +39,7 @@ final class AppRuntime {
     var downloads: [DownloadedTrackRecord] = []
     var dislikedSongs: [DislikedSongEntry] = []
     var tasteConfig: TastePreferenceConfig = TastePreferenceConfig()
+    var tasteRevision: Int = 0
     var searchHistory: [String] = []
     var priorityOrder: [String] = []
     var logs: [DiagnosticLogEntry] = []
@@ -79,6 +83,11 @@ final class AppRuntime {
         self.logs = p.loadLogs()
 
         AudioCacheManager.shared.setLimitMb(p.cacheLimitMb)
+        AudioCacheManager.shared.onCacheChanged = { [weak self] in
+            self?.refreshCacheStats()
+        }
+        self.cacheSizeBytes = AudioCacheManager.shared.totalCacheBytes()
+        self.cacheTrackCount = AudioCacheManager.shared.cachedFileCount()
 
         self.pluginManager = PluginManager(
             prefs: p,
@@ -118,9 +127,21 @@ final class AppRuntime {
     func bootstrapIfNeeded() {
         guard !bootStarted else { return }
         bootStarted = true
+        refreshCacheStats()
         Task {
             await pluginManager.restoreAllAsync(accounts: accounts)
+            if prefs.autoCheckPluginUpdates {
+                let updates = await pluginManager.checkForUpdates()
+                if !updates.isEmpty {
+                    showToast("发现 \(updates.count) 个插件有新版本，可在「设置 → 插件」更新")
+                }
+            }
         }
+    }
+
+    func refreshCacheStats() {
+        cacheSizeBytes = AudioCacheManager.shared.totalCacheBytes()
+        cacheTrackCount = AudioCacheManager.shared.cachedFileCount()
     }
 
     // MARK: - Navigation & Sheet
@@ -238,6 +259,7 @@ final class AppRuntime {
     func saveTasteConfig(_ config: TastePreferenceConfig) {
         tasteConfig = config
         prefs.saveTasteConfig(config)
+        tasteRevision += 1
     }
 
     func addSearchHistory(_ keyword: String) {
@@ -324,6 +346,7 @@ final class AppRuntime {
     func updatePriorityOrder(_ order: [String]) {
         priorityOrder = order
         prefs.priorityOrder = order
+        pluginManager.applyPriorityOrder()
     }
 
     func updateStreamCache(_ enabled: Bool) {
@@ -445,29 +468,66 @@ final class AppRuntime {
         prefs.saveLogs([])
     }
 
-    // MARK: - Import File URL
+    // MARK: - Import File URL(s)
 
     func handleIncomingFileUrl(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            showToast("读取导入文件失败")
-            return
-        }
-        let ext = url.pathExtension.lowercased()
+        handleIncomingFileUrls([url])
+    }
+
+    func handleIncomingFileUrls(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        showToast("正在导入 \(urls.count) 个文件…")
         Task {
-            do {
-                if ext == "codaplugin" || ext == "zip" || (data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B) {
-                    let rec = try await pluginManager.installPluginZipData(data, accounts: accounts)
-                    showToast("已安装插件：\(rec.manifest.name) v\(rec.manifest.version)")
-                } else {
-                    let code = String(decoding: data, as: UTF8.self)
-                    let rec = try await pluginManager.installLxScriptSource(code, fallbackName: url.deletingPathExtension().lastPathComponent)
-                    showToast("已导入音源：\(rec.name)")
+            var okCount = 0
+            var failCount = 0
+            var lastMsg = ""
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Self.readFileDataSafely(url)
+                    let ext = url.pathExtension.lowercased()
+                    if ext == "codaplugin" || ext == "zip" || (data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B) {
+                        let rec = try await pluginManager.installPluginZipData(data, accounts: accounts)
+                        lastMsg = "已安装插件：\(rec.manifest.name) v\(rec.manifest.version)"
+                    } else {
+                        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+                        let fallback = url.deletingPathExtension().lastPathComponent
+                        let rec = try await pluginManager.installLxScriptSource(text, fallbackName: fallback)
+                        lastMsg = "已导入音源：\(rec.name)"
+                    }
+                    okCount += 1
+                    appendLog(scope: "import", level: "info", message: lastMsg)
+                } catch {
+                    failCount += 1
+                    let errMsg = "导入失败（\(url.lastPathComponent)）：\(error.localizedDescription)"
+                    appendLog(scope: "import", level: "error", message: errMsg)
+                    lastMsg = errMsg
                 }
-            } catch {
-                showToast("导入失败：\(error.localizedDescription)")
+            }
+            if urls.count == 1 {
+                showToast(lastMsg)
+            } else {
+                showToast("导入完成：成功 \(okCount) 个，失败 \(failCount) 个")
             }
         }
+    }
+
+    private static func readFileDataSafely(_ url: URL) throws -> Data {
+        if let direct = try? Data(contentsOf: url), !direct.isEmpty {
+            return direct
+        }
+        var readData: Data?
+        var readError: Error?
+        var coordError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { newUrl in
+            do {
+                readData = try Data(contentsOf: newUrl)
+            } catch {
+                readError = error
+            }
+        }
+        if let data = readData { return data }
+        throw readError ?? coordError ?? HostCryptoError.invalidInput("无法读取所选文件")
     }
 }
